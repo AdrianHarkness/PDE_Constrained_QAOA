@@ -602,32 +602,38 @@ def plot_approx_ratio_and_hamming(
 
 
 def plot_depth_sweep(depths, ar, feas, title="", save_path=None):
-    """Dual-panel plot of E[AR] and feasibility probability vs QAOA depth."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5), dpi=150)
+    """Dual-panel plot of E[AR] and feasibility probability vs QAOA depth.
+
+    *ar* and *feas* have one row per depth and one column per seed, as run_depth_sweep
+    returns them: the line and labels are the median, the band is the min-max range.
+    One value per depth also works.
+    """
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5), dpi=150)
     if title:
         fig.suptitle(title, fontsize=14, fontweight="bold")
 
-    ax1.plot(depths, ar, "o-", color="tab:blue", linewidth=2, markersize=8)
-    for i, v in enumerate(ar):
-        ax1.annotate(f"{v:.3f}", (depths[i], v), textcoords="offset points",
-                     xytext=(0, 10), ha="center", fontsize=9)
-    ax1.set_xlabel("QAOA Depth (P)", fontsize=12)
-    ax1.set_ylabel("Expected Approximation Ratio", fontsize=12)
-    ax1.set_title("Approximation Ratio vs Depth")
-    ax1.set_xticks(depths)
-    ax1.set_ylim(0, 1.05)
-    ax1.grid(True, alpha=0.3)
+    for ax, values, name, ylabel, marker, color in (
+        (axes[0], ar, "Approximation Ratio", "Expected Approximation Ratio", "o-", "tab:blue"),
+        (axes[1], feas, "Feasibility Probability", "Feasibility Probability", "s-", "tab:red"),
+    ):
+        values = np.asarray(values, dtype=float).reshape(len(depths), -1)
+        n_seeds = values.shape[1]
+        median, low, high = np.median(values, axis=1), values.min(axis=1), values.max(axis=1)
 
-    ax2.plot(depths, feas, "s-", color="tab:red", linewidth=2, markersize=8)
-    for i, v in enumerate(feas):
-        ax2.annotate(f"{v:.3f}", (depths[i], v), textcoords="offset points",
-                     xytext=(0, 10), ha="center", fontsize=9)
-    ax2.set_xlabel("QAOA Depth (P)", fontsize=12)
-    ax2.set_ylabel("Feasibility Probability", fontsize=12)
-    ax2.set_title("Feasibility Probability vs Depth")
-    ax2.set_xticks(depths)
-    ax2.set_ylim(0, 1.05)
-    ax2.grid(True, alpha=0.3)
+        ax.fill_between(depths, low, high, color=color, alpha=0.2, linewidth=0)
+        ax.plot(depths, median, marker, color=color, linewidth=2, markersize=8)
+        half_width = 0.05 * np.ptp(depths)  # of a label: it must clear the band on both sides too
+        for p, v in zip(depths, median):
+            top = np.interp([p - half_width, p, p + half_width], depths, high).max()
+            ax.annotate(f"{v:.3f}", (p, top), textcoords="offset points",
+                        xytext=(0, 10), ha="center", fontsize=9)
+        ax.set_xlabel("QAOA Depth (P)", fontsize=12)
+        ax.set_ylabel(ylabel, fontsize=12)
+        spread = f"\nmedian and range of {n_seeds} seeds" if n_seeds > 1 else ""
+        ax.set_title(f"{name} vs Depth{spread}")
+        ax.set_xticks(depths)
+        ax.set_ylim(0, 1.12)  # room for a label above 1
+        ax.grid(True, alpha=0.3)
 
     plt.tight_layout()
     if save_path:
@@ -640,51 +646,67 @@ def plot_depth_sweep(depths, ar, feas, title="", save_path=None):
 # Depth Sweep & Resource Estimation
 # ============================================================
 
+class ReseedingSampler(SamplerV2):
+    """SamplerV2 that draws a new seed from *rng* for every run call.
+
+    SamplerV2(seed=...) reuses its seed, so every evaluation would see the same shot noise.
+    """
+
+    def __init__(self, rng, **kwargs):
+        super().__init__(**kwargs)
+        self._rng = rng
+
+    def run(self, pubs, *, shots=None):
+        call = copy.copy(self)  # the job reads the seed later, in its own thread
+        call._seed = int(self._rng.integers(2**31))
+        return super(ReseedingSampler, call).run(pubs, shots=shots)
+
+
 def run_depth_sweep(model, depths, optimal_value, Q, q, c, s,
-                    model_name="", initial_state=None, mixer=None):
-    """Run noiseless QAOA at each depth, computing conditional E[AR] and P(feasible).
+                    model_name="", initial_state=None, mixer=None, seeds=range(5)):
+    """Run noiseless QAOA at each depth and seed, computing conditional E[AR] and P(feasible).
 
     Training minimizes *model* with its cost scaled by scale_cost; samples are scored
-    with the original objective (Q, q, c).
+    with the original objective (Q, q, c). The seed sets the starting angles and the shots:
+    the same arguments give the same results.
 
-    Returns (expected_ars, feas_probs).
+    Returns (expected_ars, feas_probs), each of shape (len(depths), len(seeds)).
     """
-    expected_ars = []
-    feas_probs = []
+    expected_ars = np.zeros((len(depths), len(seeds)))
+    feas_probs = np.zeros((len(depths), len(seeds)))
     scaled_model = scale_cost(model)
 
-    for p in depths:
+    for i, p in enumerate(depths):
         t0 = time.time()
 
         backend = AerSimulator()
         pm = generate_preset_pass_manager(optimization_level=3, backend=backend)
-        sampler = SamplerV2(default_shots=10_000)
 
-        qaoa_kwargs = dict(
-            sampler=sampler,
-            optimizer=training_optimizer(),
-            reps=p,
-            initial_point=qiskit_initial_point(p, np.random),
-            aggregation=0.25,
-            pass_manager=pm,
-        )
-        if initial_state is not None:
-            qaoa_kwargs["initial_state"] = initial_state
-        if mixer is not None:
-            qaoa_kwargs["mixer"] = mixer
+        for j, seed in enumerate(seeds):
+            qaoa_kwargs = dict(
+                sampler=ReseedingSampler(np.random.default_rng([seed, p]), default_shots=10_000),
+                optimizer=training_optimizer(),
+                reps=p,
+                initial_point=qiskit_initial_point(p, np.random.default_rng(seed)),
+                aggregation=0.25,
+                pass_manager=pm,
+            )
+            if initial_state is not None:
+                qaoa_kwargs["initial_state"] = initial_state
+            if mixer is not None:
+                qaoa_kwargs["mixer"] = mixer
 
-        qaoa = QAOA(**qaoa_kwargs)
-        qaoa_opt = MinimumEigenOptimizer(qaoa)
-        result = qaoa_opt.solve(scaled_model)
-        samples = process_samples(result.samples, Q, q, c)
-        exp_ar, feas_prob = compute_conditional_expected_ar(samples, optimal_value, s)
-
-        expected_ars.append(exp_ar)
-        feas_probs.append(feas_prob)
+            qaoa = QAOA(**qaoa_kwargs)
+            qaoa_opt = MinimumEigenOptimizer(qaoa)
+            result = qaoa_opt.solve(scaled_model)
+            samples = process_samples(result.samples, Q, q, c)
+            expected_ars[i, j], feas_probs[i, j] = compute_conditional_expected_ar(
+                samples, optimal_value, s)
 
         elapsed = time.time() - t0
-        print(f"  [{model_name}] P={p}: E[AR]={exp_ar:.4f}, "
-              f"Feas={feas_prob:.4f} ({elapsed:.1f}s)")
+        ar, feas = (f"{np.median(v):.4f} ({v.min():.4f}-{v.max():.4f})"
+                    for v in (expected_ars[i], feas_probs[i]))
+        print(f"  [{model_name}] P={p}: E[AR]={ar}, Feas={feas} ({elapsed:.1f}s)")
 
     return expected_ars, feas_probs
 

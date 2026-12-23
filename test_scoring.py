@@ -73,15 +73,14 @@ def test_infeasible_sample_is_not_reported_as_best():
 
 def test_depth_sweep_scores_without_penalty(monkeypatch):
     monkeypatch.setattr(helpers, "training_optimizer", lambda: COBYLA(rhobeg=0.1, maxiter=5))
-    np.random.seed(0)
 
     ars, feasibilities = helpers.run_depth_sweep(
-        helpers.build_penalty_qubo(Q, q, c, S, LAM), [1], OPTIMUM, Q, q, c, S)
-    assert 0 < ars[0] <= 1 and 0 < feasibilities[0] <= 1
+        helpers.build_penalty_qubo(Q, q, c, S, LAM), [1], OPTIMUM, Q, q, c, S, seeds=[0])
+    assert 0 < ars <= 1 and 0 < feasibilities <= 1
 
     # If every choice of sources has the same f, every feasible sample is optimal.
     flat = np.zeros((N, N)), np.zeros(N), 1.0
     ars, feasibilities = helpers.run_depth_sweep(
-        helpers.build_penalty_qubo(*flat, S, LAM), [1], 1.0, *flat, S)
-    assert ars[0] == pytest.approx(1)
-    assert 0 < feasibilities[0] <= 1
+        helpers.build_penalty_qubo(*flat, S, LAM), [1], 1.0, *flat, S, seeds=[0])
+    assert ars == pytest.approx(1)
+    assert 0 < feasibilities <= 1

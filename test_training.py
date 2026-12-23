@@ -154,13 +154,12 @@ def test_depth_sweep_starts_from_the_ramp(monkeypatch):
         raise Stop(x0, fun(x0))
 
     monkeypatch.setattr(helpers, "training_optimizer", lambda: optimizer)
-    np.random.seed(5)
     model, problem, _, _ = penalty_case()
     with pytest.raises(Stop) as stopped:
-        helpers.run_depth_sweep(problem, [DEPTH], 1.0, Q, q, c, S)
+        helpers.run_depth_sweep(problem, [DEPTH], 1.0, Q, q, c, S, seeds=[5])
     start, energy = stopped.value.args
 
-    gammas, betas = helpers.initial_angles(DEPTH, np.random.RandomState(5))
+    gammas, betas = helpers.initial_angles(DEPTH, np.random.default_rng(5))
     np.testing.assert_array_equal(start, np.r_[betas, gammas])
     # The energy QAOA measures there (10,000 shots) is the exact one of the scaled model,
     # which the other order or the original cost would miss.
@@ -173,9 +172,59 @@ def test_depth_sweep_starts_from_the_ramp(monkeypatch):
 def test_depth_sweep_accepts_a_constraint(monkeypatch):
     monkeypatch.setattr(helpers, "training_optimizer", lambda: helpers.COBYLA(maxiter=4))
     problem = helpers.build_bqo(Q, q, c, S, constraint_sense="<=")
-    (ar,), (feasibility,) = helpers.run_depth_sweep(problem, [1], 1.0, Q, q, c, S)
-    assert np.isfinite(ar) and 0 < feasibility <= 1
+    ar, feasibility = helpers.run_depth_sweep(problem, [1], 1.0, Q, q, c, S, seeds=[0])
+    assert np.isfinite(ar).all() and 0 < feasibility <= 1
     assert problem.get_num_linear_constraints() == 1
+
+
+def test_depth_sweep_is_reproducible(monkeypatch):
+    monkeypatch.setattr(helpers, "training_optimizer", lambda: helpers.COBYLA(maxiter=4))
+    problem = penalty_case()[1]
+    sweep = lambda depths, seeds: np.array(helpers.run_depth_sweep(problem, depths, 1.0, Q, q, c, S, seeds=seeds))
+    np.random.seed(0)
+    first = sweep([1, 2], range(3))
+    np.random.seed(1)
+    assert first.shape == (2, 2, 3)  # metric, depth, seed
+    np.testing.assert_array_equal(sweep([1, 2], range(3)), first)
+    np.testing.assert_array_equal(sweep([2], [1]), first[:, 1:, 1:2])  # a run does not depend on the others
+    assert all(len(set(row)) == 3 for row in first.reshape(-1, 3))
+
+
+def test_every_sampler_call_has_its_own_seed(monkeypatch):
+    used = []
+    run = helpers.AerSimulator.run
+
+    def record(self, *args, **kwargs):
+        used.append(kwargs["seed_simulator"])
+        return run(self, *args, **kwargs)
+
+    monkeypatch.setattr(helpers.AerSimulator, "run", record)
+    monkeypatch.setattr(helpers, "training_optimizer", lambda: helpers.COBYLA(maxiter=6))
+    sweep = lambda: helpers.run_depth_sweep(penalty_case()[1], [1, 2], 1.0, Q, q, c, S, seeds=range(2))
+    sweep()
+    first = used.copy()
+    used.clear()
+    sweep()
+    assert used == first
+    assert len(set(first)) == len(first) == 2 * 2 * (6 + 1)  # 6 evaluations and the final sampling
+
+
+def test_depth_sweep_plot():
+    depths = [1, 2, 4]
+    ar = np.array([[0.2, 0.9, 0.3], [0.5, 0.4, 0.6], [1.0, 0.7, 0.8]])
+    fig = helpers.plot_depth_sweep(depths, ar, ar / 2)
+    for ax, values in zip(fig.axes, (ar, ar / 2)):
+        line, = ax.lines
+        np.testing.assert_allclose(line.get_xydata(), np.c_[depths, np.median(values, axis=1)])
+        band = ax.collections[0].get_paths()[0].vertices
+        for p, row in zip(depths, values):
+            y = band[band[:, 0] == p, 1]
+            assert (y.min(), y.max()) == (row.min(), row.max())
+        assert [text.get_text() for text in ax.texts] == [f"{v:.3f}" for v in np.median(values, axis=1)]
+        assert "median and range of 3 seeds" in ax.get_title()
+    single = helpers.plot_depth_sweep(depths, ar[:, 0], ar[:, 0])
+    np.testing.assert_allclose(single.axes[0].lines[0].get_ydata(), ar[:, 0])
+    helpers.plt.close("all")
 
 
 def test_optimizer_stays_near_the_start():
