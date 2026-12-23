@@ -302,11 +302,22 @@ def setup_noisy_backend():
 # Sample Processing & Analysis
 # ============================================================
 
-def process_samples(samples, objective, n_original, sort=True):
-    """Re-evaluate fvals via *objective*, strip x to first n_original bits."""
+def original_objective(u, Q, q, c):
+    """f(u) = u'Qu + q'u + c for the original variables only, without any penalty."""
+    return float(u @ Q @ u + q @ u + c)
+
+
+def process_samples(samples, Q, q, c, sort=True):
+    """Strip x to the original variables u and set fval to the original objective f(u).
+
+    Extra bits (penalty slack, XY slack qubits) are bookkeeping and never affect fval.
+    An infeasible sample can score below the constrained optimum, so the first sample
+    after sorting is not the best solution: use best_feasible_sample for that.
+    """
+    n = len(q)
     for samp in samples:
-        samp.fval = objective.evaluate(samp.x)
-        samp.x = samp.x[:n_original]
+        samp.x = samp.x[:n]
+        samp.fval = original_objective(samp.x, Q, q, c)
     if sort:
         samples.sort(key=lambda s: s.fval)
     return samples
@@ -317,6 +328,11 @@ def filter_feasible(samples, s, n_vars=None):
     if n_vars is None:
         return [samp for samp in samples if sum(samp.x) <= s]
     return [samp for samp in samples if sum(samp.x[:n_vars]) <= s]
+
+
+def best_feasible_sample(samples, s, n_vars=None):
+    """Feasible sample with the lowest fval, or None if no sample is feasible."""
+    return min(filter_feasible(samples, s, n_vars), key=lambda samp: samp.fval, default=None)
 
 
 def compute_feasibility_prob(samples, s, n_vars=None):
@@ -559,9 +575,11 @@ def plot_depth_sweep(depths, ar, feas, title="", save_path=None):
 # Depth Sweep & Resource Estimation
 # ============================================================
 
-def run_depth_sweep(model, depths, optimal_value, n_original, s,
+def run_depth_sweep(model, depths, optimal_value, Q, q, c, s,
                     model_name="", initial_state=None, mixer=None):
     """Run noiseless QAOA at each depth, computing conditional E[AR] and P(feasible).
+
+    Training minimizes *model*; samples are scored with the original objective (Q, q, c).
 
     Returns (expected_ars, feas_probs).
     """
@@ -591,24 +609,8 @@ def run_depth_sweep(model, depths, optimal_value, n_original, s,
         qaoa = QAOA(**qaoa_kwargs)
         qaoa_opt = MinimumEigenOptimizer(qaoa)
         result = qaoa_opt.solve(model)
-        samples = result.samples
-
-        for samp in samples:
-            samp.fval = model.objective.evaluate(samp.x)
-
-        feas_prob = sum(
-            samp.probability for samp in samples
-            if sum(samp.x[:n_original]) <= s
-        )
-
-        if feas_prob > 0:
-            exp_ar = sum(
-                samp.probability * (optimal_value / samp.fval)
-                for samp in samples
-                if sum(samp.x[:n_original]) <= s and samp.fval > 0
-            ) / feas_prob
-        else:
-            exp_ar = 0.0
+        samples = process_samples(result.samples, Q, q, c)
+        exp_ar, feas_prob = compute_conditional_expected_ar(samples, optimal_value, s)
 
         expected_ars.append(exp_ar)
         feas_probs.append(feas_prob)
