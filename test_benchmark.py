@@ -58,3 +58,35 @@ def test_cvar():
     model.probabilities = lambda _: np.array([0.5, 0.1, 0.4])
     assert model.cvar(None, 1) == pytest.approx(0.1 * 1 + 0.4 * 2 + 0.5 * 3)
     assert model.cvar(None, 0.25) == pytest.approx((0.1 * 1 + 0.15 * 2) / 0.25)
+
+
+def test_frontier_keeps_only_unbeaten_points():
+    assert benchmark.frontier([(1, 5), (2, 4), (2, 3), (0, 5), (3, 1), (2.5, 1)]) == [(1, 5), (2, 4), (3, 1)]
+    assert benchmark.frontier([(1, 1), (1, 1)]) == [(1, 1)]
+
+
+def test_circuit_cost_matches_full_circuit():
+    """Start state + depth x one layer, as logged, equals compiling the whole XY circuit."""
+    path = benchmark.ROOT / "ifiss3.6" / "QUBO_3_corrected.mat"
+    start, layer = benchmark.cost_circuits(helpers, path)["xy"]
+    small_start = QuantumCircuit(layer.num_qubits)
+    small_start.x([0, 1])
+    whole = small_start.compose(layer).compose(layer)
+    assert benchmark.count_cnots(whole) == benchmark.count_cnots(small_start) + 2 * benchmark.count_cnots(layer)
+    assert benchmark.count_cnots(None) == 0
+    assert benchmark.count_cnots(start) > 0
+
+
+def test_fix_effect_wording():
+    def rows(stage, share, cnots):
+        guess = dict(stage=stage, instance="I", depth=0, seed=0, feasibility=0.1, p_optimal=0.1, cnots="")
+        return [dict(guess, method="random"), dict(guess, method="random_feasible")] + [
+            dict(guess, method="xy", depth=3, seed=k, feasibility=share[k], cnots=cnots) for k in range(2)]
+
+    log = rows("a", [0.2, 0.3], 100) + rows("b", [0.4, 0.5], 40) + rows("c", [0.5, 0.4], 40)
+    effect = lambda before, after, metric: benchmark.effect(log, before, after, "I", "xy", 3, metric)
+    assert effect("a", "b", "feasibility") == ("better +20 pts", "better")
+    assert effect("b", "a", "feasibility") == ("worse −20 pts", "worse")
+    assert effect("b", "c", "feasibility")[1] == ""
+    assert effect("a", "b", "cnots") == ("better −60", "better")
+    assert effect("b", "c", "cnots") == ("no change", "")

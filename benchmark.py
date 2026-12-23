@@ -1,7 +1,7 @@
 """
 Track how each fix changes the two QAOA models.
 
-Run once after every fix, then look at results/progress.png:
+Run once after every fix, then look at the dashboard in results/progress.png:
 
     python benchmark.py run "2 scoring"      # benchmark the working tree, redraw the figure
     python benchmark.py report               # print the table and redraw, without running
@@ -22,6 +22,7 @@ Metrics, one row per run in results/benchmark_log.csv:
     normalized_ar  mean over feasible samples of (f_worst - f) / (f_worst - f_opt),
                    with best and worst taken over feasible choices: 1 best, 0 worst
     p_optimal      P(sampling an optimal choice of sources)
+    cnots          CNOTs in the circuit, start state included, if any two qubits can interact
 The rows "random" (any bitstring) and "random_feasible" (any allowed choice of
 sources) give the values expected from guessing.
 """
@@ -56,7 +57,7 @@ SEEDS = range(10)
 SETTINGS = {"optimizer": "SPSA", "cvar": 0.25, "init": "uniform[0,2pi]", "cost_scale": 1}
 
 METRICS = ("feasibility", "ar_penalized", "ar_objective", "normalized_ar", "p_optimal")
-FIELDS = ("stage", "commit", "date", "settings", "instance", "method", "depth", "seed", "lambda") + METRICS
+FIELDS = ("stage", "commit", "date", "settings", "instance", "method", "depth", "seed", "lambda") + METRICS + ("cnots",)
 
 
 def initial_point(depth, rng):
@@ -167,6 +168,44 @@ def score(model, p):
 
 
 # ============================================================
+# Circuit cost
+# ============================================================
+
+def cost_circuits(helpers, data_path):
+    """For each method, the circuits for the start state and for one QAOA layer (None: no CNOTs)."""
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import QAOAAnsatz
+
+    Phi, M, Kinv, yd = helpers.load_pde_data(str(data_path))
+    Q, q, c = helpers.generate_pde_qubo(M, Kinv, Phi, yd)
+    penalty = helpers.build_penalty_qubo(Q, q, c, S, helpers.compute_lambda(Q, q, c, S))
+    xy = helpers.build_bqo(Q, q, c, S)
+    xy.remove_linear_constraint("hamming_weight")
+    n_xy = xy.get_num_vars()
+
+    def layer(problem, **options):
+        ansatz = QAOAAnsatz(problem.to_ising()[0], reps=1, **options)
+        return ansatz.assign_parameters([0.1] * ansatz.num_parameters)
+
+    return {
+        "penalty": (None, layer(penalty)),
+        "xy": (helpers.prepare_dicke_state(n_xy, S),
+               layer(xy, initial_state=QuantumCircuit(n_xy), mixer_operator=helpers.build_ring_xy_mixer(n_xy))),
+    }
+
+
+def count_cnots(circuit):
+    from qiskit import transpile
+
+    if circuit is None:
+        return 0
+    # Optimizing harder is slow on the hundreds of thousands of gates that "initialize" expands to.
+    level = 1 if "initialize" in circuit.count_ops() else 3
+    compiled = transpile(circuit, basis_gates=["u", "cx", "reset"], optimization_level=level, seed_transpiler=0)
+    return compiled.count_ops().get("cx", 0)
+
+
+# ============================================================
 # Running
 # ============================================================
 
@@ -229,6 +268,8 @@ def run_stage(stage, ref, data_pattern, workers):
             commit = git("describe", "--always", "--dirty=+uncommitted").decode().strip()
         helpers = load_helpers(source / "pde_qaoa_helpers.py")
         problems = {i: build_models(helpers, source / data_pattern.format(instance=i)) for i in INSTANCES}
+        circuits = {(i, m): pair for i in INSTANCES
+                    for m, pair in cost_circuits(helpers, source / data_pattern.format(instance=i)).items()}
 
     results = []
     for instance, (_, models) in problems.items():
@@ -247,13 +288,16 @@ def run_stage(stage, ref, data_pattern, workers):
     jobs.sort(key=lambda job: (job[1] != "penalty", -job[2]))  # longest first
     start = time.time()
     with get_context("spawn").Pool(workers, _init_worker, (problems,)) as pool:
+        counting = {key: pool.map_async(count_cnots, pair) for key, pair in circuits.items()}
         results += pool.imap_unordered(_run, jobs)
+        cnots = {key: counts.get() for key, counts in counting.items()}  # start state, one layer
     print(f"{len(jobs)} runs in {time.time() - start:.0f}s")
 
     settings = " ".join(f"{k}={v}" for k, v in SETTINGS.items())
     rows = [
         dict(zip(FIELDS, (stage, commit, date.today().isoformat(), settings, *job, f"{problems[job[0]][0]:.6g}")),
-             **{k: f"{v:.6g}" for k, v in scores.items()})
+             **{k: f"{v:.6g}" for k, v in scores.items()},
+             cnots=cnots[job[:2]][0] + job[2] * cnots[job[:2]][1] if job[:2] in cnots else "")
         for job, scores in sorted(results)
     ]
     LOG.parent.mkdir(exist_ok=True)
@@ -270,6 +314,10 @@ def run_stage(stage, ref, data_pattern, workers):
 # ============================================================
 
 LABELS = {"penalty": "Penalty", "xy": "XY mixer"}
+COLORS = {"penalty": "#257de0", "xy": "#f47230"}
+MARKERS = {"penalty": "o", "xy": "s"}
+INK, MUTED, GRID, BASE, SHADE = "#191919", "#666666", "#e7e7e7", "#c2c2c2", "#f2f2f2"
+VERDICTS = {"better": "#cfead0", "worse": "#f8d3cf"}
 CLEAR = 0.9  # share of seeds that must move the same way for an effect to count as clear
 
 
@@ -324,106 +372,241 @@ def print_report(rows, instance):
                 print(f"{stage:<18}{method:<17}{depth:>2} {cells}")
 
 
-def plot_progress(rows, instance, depth, path):
+def number(stage):
+    """ "2 scoring" -> "2" """
+    return stage.split()[0]
+
+
+def as_percent(share):
+    return f"{100 * share:.0f}%" if share >= 0.1 else f"{100 * share:.2g}%"
+
+
+def against_guessing(odds):
+    return f"{odds:.1f}× as often as" if odds >= 1 else f"{1 / odds:.0f}× less often than" if odds > 0 else "never, unlike"
+
+
+def frontier(points):
+    """The points that no other point matches or beats on both values (higher is better), by rising first value."""
+    best, kept = -np.inf, []
+    for a, b in sorted(set(points), reverse=True):
+        if b > best:
+            kept.append((a, b))
+            best = b
+    return kept[::-1]
+
+
+def effect(rows, before, after, instance, method, depth, metric):
+    """What a fix did to one metric, in words, and whether that is "better", "worse" or "" (no clear change)."""
+    if metric == "cnots":
+        change = values(rows, after, instance, method, depth, metric) - values(rows, before, instance, method, depth, metric)
+        clear, good, text = True, change[0] < 0, f"{change[0]:+,.0f}"
+    else:
+        change, clear = impact(rows, before, after, instance, method, depth, metric)
+        middle = np.median(change)
+        good, text = middle > 0, f"{middle:+.2f}" if metric == "normalized_ar" else f"{100 * middle:+.2g} pts"
+    if np.abs(change).max() < 1e-9:
+        return "no change", ""
+    if not clear:
+        return f"unclear ({text.replace('-', '−')})", ""
+    verdict = "better" if good else "worse"
+    return f"{verdict} {text.replace('-', '−')}", verdict
+
+
+def plot_dashboard(rows, instance, depth, path):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
-    from matplotlib.ticker import PercentFormatter
+    from matplotlib.patches import Patch
+    from matplotlib.patheffects import withStroke
+    from matplotlib.ticker import FuncFormatter, PercentFormatter
 
-    ink, muted, grid, base = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
-    color = {"penalty": "#257de0", "xy": "#f47230"}
-    marker = {"penalty": "o", "xy": "s"}
-    panels = [
-        ("feasibility", "Feasibility", "share of samples with at most s sources on"),
-        ("normalized_ar", "Normalized approximation ratio", "feasible samples: 1 = best choice, 0 = worst"),
-        ("p_optimal", "Chance of sampling the optimum", "probability per sample"),
-    ]
     stages = list(dict.fromkeys(r["stage"] for r in rows))
-    names = [stages[0]] + [
-        after + (" †" if problem_changed(rows, before, after, instance) else "")
-        for before, after in zip(stages, stages[1:])
-    ]
+    latest = stages[-1]
+    fixes = list(zip(stages, stages[1:]))
+    # Runs of consecutive stages that solve the same problem; only these can be compared directly.
+    runs = [[0]]
+    for k, (before, after) in enumerate(fixes, start=1):
+        if problem_changed(rows, before, after, instance):
+            runs.append([])
+        runs[-1].append(k)
+    current = [stages[k] for k in runs[-1]]
+    halo = [withStroke(linewidth=3, foreground="white")]
+    dashes = (0, (4, 3))
+
+    def middle(stage, method, metric):
+        return float(np.median(values(rows, stage, instance, method, depth, metric)))
+
+    def style(ax, title, subtitle):
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.spines[["left", "bottom"]].set_color(BASE)
+        ax.tick_params(length=0, which="both")
+        ax.grid(axis="y", color=GRID, linewidth=0.8)
+        ax.set_axisbelow(True)
+        ax.set_title(f"{title}\n", loc="left", fontsize=12, fontweight="bold")
+        ax.text(0, 1.03, subtitle, transform=ax.transAxes, color=MUTED, fontsize=9.5).set_in_layout(False)
+
+    plt.rcParams.update({"font.size": 10, "text.color": INK, "axes.labelcolor": MUTED,
+                         "xtick.color": MUTED, "ytick.color": MUTED})
+    table_height = 0.95 + 0.34 * len(fixes)
+    fig = plt.figure(figsize=(14, 11 + table_height), dpi=130, layout="constrained")
+    fig.get_layout_engine().set(w_pad=0.16, h_pad=0.06)
+    head, top, mid, low, foot = fig.subfigures(5, 1, height_ratios=[1.15, 4.5, 4.8, table_height, 0.45])
+
+    # Where things stand
+    head.text(0.012, 0.93, f"QAOA progress after fix {latest.replace(' ', ' (', 1)})" if fixes else "QAOA progress: starting point",
+              fontsize=18, fontweight="bold", va="top")
+    for row, method in enumerate(METHODS):
+        odds = middle(latest, method, "p_optimal") / guess(rows, latest, instance, "p_optimal")
+        y = 0.45 - 0.27 * row
+        head.add_artist(Line2D([0.018], [y], color=COLORS[method], marker=MARKERS[method], markersize=10))
+        head.text(0.03, y, LABELS[method], fontsize=12.5, fontweight="bold", va="center")
+        head.text(0.105, y, f"{as_percent(middle(latest, method, 'feasibility'))} of samples are feasible.  Finds the optimum "
+                  f"{against_guessing(odds)} random guessing.  Needs {middle(latest, method, 'cnots'):,.0f} CNOTs.",
+                  fontsize=12.5, va="center")
+    head.text(0.988, 0.9, f"{instance}, at most {S} sources, depth {depth}\nmedian of {len(SEEDS)} seeds, noiseless",
+              fontsize=9.5, color=MUTED, ha="right", va="top")
+
+    # Progress: each metric after each fix
     x = np.arange(len(stages))
-    rows_below = max(len(stages) - 1, 1)
-
-    plt.rcParams.update({"font.size": 10, "text.color": ink, "axes.labelcolor": muted,
-                         "xtick.color": muted, "ytick.color": muted})
-    fig, axes = plt.subplots(2, 3, figsize=(14, 6.4 + 0.55 * rows_below), dpi=150, layout="constrained",
-                             gridspec_kw={"height_ratios": [3.4, 0.9 + 0.55 * rows_below], "hspace": 0.08})
-    fig.suptitle(f"QAOA progress by fix: {instance}, depth {depth}, s = {S}, median and middle half of {len(SEEDS)} seeds",
-                 fontsize=13, fontweight="bold", x=0.01, ha="left")
-
-    for col, (metric, title, subtitle) in enumerate(panels):
-        top, low = axes[0, col], axes[1, col]
-        percent = metric != "normalized_ar"
-        for ax in (top, low):
-            ax.spines[["top", "right"]].set_visible(False)
-            ax.spines[["left", "bottom"]].set_color(base)
-            ax.tick_params(length=0)
-
-        # Progress: the level after each fix
-        baseline = [guess(rows, stage, instance, metric) for stage in stages]
-        top.plot(x, baseline, color=muted, linewidth=1.5, linestyle=(0, (4, 3)), zorder=1)
-        for method, shift in zip(METHODS, (-0.05, 0.05)):
-            data = np.array([values(rows, stage, instance, method, depth, metric) for stage in stages])
-            lo, mid, hi = np.percentile(data, [25, 50, 75], axis=1)
-            top.errorbar(x + shift, mid, yerr=[mid - lo, hi - mid], color=color[method], marker=marker[method],
-                         markersize=8, markeredgecolor="white", linewidth=2, elinewidth=1.5, zorder=3)
-            top.annotate(f"{100 * mid[-1]:.3g}%" if percent else f"{mid[-1]:.2f}", (x[-1] + shift, mid[-1]), xytext=(10, 0), textcoords="offset points",
-                         va="center", color=ink, fontsize=10)
-        top.set_title(f"{title}\n", loc="left", fontsize=11, fontweight="bold")
-        top.text(0, 1.03, subtitle, transform=top.transAxes, color=muted, fontsize=9)
-        top.set_xticks(x, [name.split()[0] + (" †" if "†" in name else "") for name in names])
-        top.set_xlabel("issue fixed", fontsize=9)
-        top.set_xlim(-0.35, (len(stages) - 1) * 1.12 + 0.3)
-        ceiling = 1.05 if metric != "p_optimal" else top.get_ylim()[1]
-        top.set_ylim(-0.02 * ceiling, ceiling)
-        if percent:
-            top.yaxis.set_major_formatter(PercentFormatter(1))
-            low.xaxis.set_major_formatter(lambda value, _: f"{100 * value:+g}" if value else "0")
-        top.grid(axis="y", color=grid, linewidth=0.8)
-        top.set_axisbelow(True)
-
-        # Impact: the change caused by each fix
-        low.axvline(0, color=base, linewidth=1)
-        for row, (before, after) in enumerate(zip(stages, stages[1:])):
-            for method, shift in zip(METHODS, (-0.17, 0.17)):
-                change, clear = impact(rows, before, after, instance, method, depth, metric)
-                lo, mid, hi = np.percentile(change, [25, 50, 75])
-                low.plot([lo, hi], [row + shift] * 2, color=color[method], linewidth=2, alpha=1 if clear else 0.45)
-                low.plot(mid, row + shift, marker=marker[method], markersize=9, color=color[method],
-                         markerfacecolor=color[method] if clear else "white", markeredgewidth=1.5)
-                label = f"{100 * mid:+.2g} pts" if percent else f"{mid:+.2f}"
-                if np.abs(change).max() < 1e-9:
-                    label = "no change"
-                elif not clear:
-                    label += ", unclear"
-                low.annotate(label, (hi, row + shift), xytext=(9, 0),
-                             textcoords="offset points", va="center", fontsize=9, color=ink if clear else muted)
-        low.set_ylim(rows_below - 0.5, -0.5)
-        low.set_yticks(range(len(stages) - 1), names[1:] if col == 0 else [""] * (len(stages) - 1))
-        left, right = low.get_xlim()
-        reach = max(abs(left), abs(right))
-        low.set_xlim(min(left, -0.15 * reach), right + 0.45 * (right - left))
-        low.set_title("Impact of each fix", loc="left", fontsize=10, fontweight="bold")
-        unit = " (percentage points)" if percent else ""
-        low.set_xlabel(f"change in lead over random guessing{unit}", fontsize=9)
-        low.grid(axis="x", color=grid, linewidth=0.8)
-        low.set_axisbelow(True)
-
-    handles = [Line2D([], [], color=color[m], marker=marker[m], markersize=8, linewidth=2, label=LABELS[m]) for m in METHODS]
-    handles += [
-        Line2D([], [], color=muted, linewidth=1.5, linestyle=(0, (4, 3)), label="Random guessing"),
-        Line2D([], [], color=muted, marker="o", markersize=8, markerfacecolor="white", linewidth=0,
-               label=f"Hollow: unclear, fewer than {CLEAR:.0%} of seeds agree"),
+    panels = [
+        ("feasibility", "Feasibility", "samples within the source limit"),
+        ("normalized_ar", "Approximation ratio (normalized)", "feasible samples: 1 = best choice, 0 = worst"),
+        ("p_optimal", "Chance of the optimum", "probability per sample"),
     ]
-    if any(name.endswith("†") for name in names):
-        handles.append(Line2D([], [], linewidth=0, label="† fix changed the problem itself: not like for like"))
-    fig.legend(handles=handles, loc="outside lower left", ncols=5, frameon=False, fontsize=10)
+    for ax, (metric, title, subtitle) in zip(top.subplots(1, 3), panels):
+        percent = metric != "normalized_ar"
+        style(ax, title, subtitle + "; higher is better")
+        level = np.array([guess(rows, stage, instance, metric) for stage in stages])
+        ax.set_xlim(-0.5, len(stages) - 0.5 + 0.12 * len(stages))
+        for run in runs:
+            edges = [run[0] - 0.5, *run, run[-1] + 0.5 if run is not runs[-1] else ax.get_xlim()[1]]
+            heights = np.r_[level[run[0]], level[run], level[run[-1]]]
+            ax.fill_between(edges, heights, color=SHADE, linewidth=0, zorder=0)
+            ax.plot(edges, heights, color=MUTED, linewidth=1.3, linestyle=dashes, zorder=1)
+        for method, shift in zip(METHODS, (-0.04, 0.04)):
+            data = np.array([values(rows, stage, instance, method, depth, metric) for stage in stages])
+            lo, mid_, hi = np.percentile(data, [25, 50, 75], axis=1)
+            for run in runs:
+                now = run is runs[-1]
+                ax.errorbar(x[run] + shift, mid_[run], yerr=[(mid_ - lo)[run], (hi - mid_)[run]], color=COLORS[method],
+                            marker=MARKERS[method], markersize=9, markeredgecolor="white", linewidth=2.2,
+                            elinewidth=1.3, alpha=1 if now else 0.4, zorder=3)
+            ax.annotate(as_percent(mid_[-1]) if percent else f"{mid_[-1]:.2f}",
+                        (x[-1] + shift, mid_[-1]), xytext=(10, 0), textcoords="offset points", va="center",
+                        fontsize=12, fontweight="bold", path_effects=halo, zorder=5)
+        for run in runs[1:]:
+            ax.axvline(run[0] - 0.5, color=BASE, linewidth=1)
+        ceiling = 1.08 if metric != "p_optimal" else 1.1 * ax.get_ylim()[1]
+        ax.set_ylim(0 if metric == "p_optimal" else -0.02, ceiling)
+        if len(runs) > 1:
+            ax.text(0.012, 0.63, "wrong problem", transform=ax.transAxes, rotation=90, fontsize=9, color=MUTED, va="center")
+        ax.set_xticks(x, [s.replace(" ", "\n", 1) for s in stages] if len(stages) <= 5 else [number(s) for s in stages])
+        ax.tick_params(axis="x", labelsize=10)
+        if percent:
+            ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{100 * v:g}%"))
+
+    # Trade-offs: two metrics at a time, one point per fix
+    left, right = mid.subplots(1, 2)
+    note = "" if len(current) == len(stages) else f"; stages before fix {number(current[0])} solved another problem and are left out"
+    style(left, "Pareto view: feasibility and approximation ratio", "best is top right" + note)
+    style(right, "Pareto view: chance of the optimum and circuit cost", "best is top left: likely to succeed with a small circuit")
+    trade_offs = [(left, "feasibility", "normalized_ar", 1), (right, "cnots", "p_optimal", -1)]
+    left.set_xlim(-0.02, 1.08)
+    right.set_xscale("log")
+    costs = [middle(s, m, "cnots") for s in current for m in METHODS]
+    right.set_xlim(min(costs) / 2, max(costs) * 4)
+    for ax, metric_x, metric_y, direction in trade_offs:
+        paths = {m: [(middle(s, m, metric_x), middle(s, m, metric_y)) for s in current] for m in METHODS}
+        level = guess(rows, latest, instance, metric_y)
+        ax.set_ylim(0, 1.05 if metric_y == "normalized_ar" else 1.25 * max(level, *(y for p in paths.values() for _, y in p)))
+        ax.axhspan(0, level, color=SHADE, linewidth=0, zorder=0)
+        ax.axhline(level, color=MUTED, linewidth=1.3, linestyle=dashes, zorder=1)
+        ax.annotate("worse than random guessing", (0.5, level), xycoords=ax.get_yaxis_transform(), xytext=(0, -6),
+                    textcoords="offset points", fontsize=9.5, color=MUTED, va="top", ha="center", zorder=2)
+        for k, stage in enumerate(current):
+            edge = [(direction * a, b) for a, b in frontier([(direction * paths[m][k][0], paths[m][k][1]) for m in METHODS])]
+            edge.sort(key=lambda point: -direction * point[0])  # from the best first value to the worst
+            now = stage == latest
+            # Everything on the far side of this staircase is beaten by one of the points.
+            corners = [(edge[0][0], 0)]
+            for (a, b), following in zip(edge, edge[1:] + [None]):
+                corners += [(a, b), (following[0], b) if following else (ax.get_xlim()[0 if direction > 0 else 1], b)]
+            ax.plot(*zip(*corners), color=INK if now else BASE, linewidth=1.6 if now else 1, zorder=2.5 if now else 2.2)
+    fig.canvas.draw()  # settles the layout, which decides which points and labels overlap
+    for ax, metric_x, metric_y, direction in trade_offs:
+        for method in METHODS:
+            points = [(middle(s, method, metric_x), middle(s, method, metric_y)) for s in current]
+            clusters = []
+            for stage, point in zip(current, points):
+                pixel = ax.transData.transform(point)
+                if clusters and np.hypot(*(pixel - clusters[-1][0])) < 22:
+                    clusters[-1][2].append(number(stage))
+                else:
+                    clusters.append((pixel, point, [number(stage)]))
+                now = stage == latest
+                ax.plot(*point, marker=MARKERS[method], markersize=13 if now else 8, color=COLORS[method],
+                        alpha=1 if now else 0.45, markeredgecolor="white", zorder=5 if now else 4, clip_on=False)
+            for (_, a, _), (_, b, _) in zip(clusters, clusters[1:]):
+                ax.annotate("", b, a, zorder=3, arrowprops={"arrowstyle": "->", "color": COLORS[method], "alpha": 0.6,
+                                                            "linewidth": 1.8, "shrinkA": 7, "shrinkB": 9})
+            at_edge = method == "xy" and ax is left
+            for _, point, members in clusters:
+                span = f"fix {members[0]}" if len(members) == 1 else f"fixes {members[0]}–{members[-1]}"
+                below = at_edge and members is not clusters[-1][2]  # clear of the latest label
+                ax.annotate(span.replace("fix original", "original"), point, xytext=(-11 if at_edge else 11, -18 if below else 10),
+                            textcoords="offset points", ha="right" if at_edge else "left", fontsize=10,
+                            fontweight="bold" if latest in current and number(latest) in members else "normal",
+                            path_effects=halo, zorder=6)
+    left.set_xlabel("feasibility")
+    left.set_ylabel("approximation ratio (normalized)")
+    left.xaxis.set_major_formatter(PercentFormatter(1))
+    right.set_xlabel("CNOTs in the circuit, start state included (each gridline is 10× more)")
+    right.set_ylabel("chance of the optimum")
+    right.grid(axis="x", color=GRID, linewidth=0.8)
+    right.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    right.xaxis.set_minor_formatter("")
+    right.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{100 * v:g}%"))
+
+    # What each fix did
+    ax = low.subplots()
+    ax.axis("off")
+    ax.set_title("What each fix did", loc="left", fontsize=12, fontweight="bold")
+    columns = [(metric, method) for metric in ("feasibility", "normalized_ar", "p_optimal", "cnots") for method in METHODS]
+    names = {"feasibility": "Feasibility", "normalized_ar": "Approximation ratio", "p_optimal": "Chance of optimum", "cnots": "CNOTs"}
+    start, width = 0.15, 0.85 / len(columns)
+    ax.set_xlim(0, 1)
+    ax.set_ylim(len(fixes) + 1.5, 0)
+    for col, (metric, method) in enumerate(columns):
+        if col % 2 == 0:
+            ax.text(start + (col + 1) * width, 0.4, names[metric], ha="center", va="center", fontweight="bold")
+        ax.text(start + (col + 0.5) * width, 1.05, LABELS[method], ha="center", va="center", color=MUTED, fontsize=9.5)
+    for row, (before, after) in enumerate(fixes):
+        y = row + 1.5
+        new_problem = problem_changed(rows, before, after, instance)
+        ax.text(0, y + 0.5, after + (" *" if new_problem else ""), va="center", fontweight="bold" if after == latest else "normal")
+        for col, (metric, method) in enumerate(columns):
+            text, verdict = effect(rows, before, after, instance, method, depth, metric)
+            if new_problem and verdict:
+                text, verdict = text.split(" ", 1)[1], ""
+            ax.add_patch(plt.Rectangle((start + col * width + 0.002, y + 0.05), width - 0.004, 0.9, linewidth=0,
+                                       color=VERDICTS.get(verdict, "#f6f6f6")))
+            ax.text(start + (col + 0.5) * width, y + 0.5, text, ha="center", va="center", fontsize=9.5,
+                    color=INK if verdict else MUTED)
+
+    handles = [Line2D([], [], color=COLORS[m], marker=MARKERS[m], markersize=9, linewidth=2, label=LABELS[m]) for m in METHODS]
+    handles += [
+        Line2D([], [], color=MUTED, linewidth=1.3, linestyle=dashes, label="Random guessing"),
+        Line2D([], [], color=INK, linewidth=1.6, label="Pareto frontier now (grey: earlier)"),
+        Patch(color=VERDICTS["better"], label="Better"), Patch(color=VERDICTS["worse"], label="Worse"),
+    ]
+    foot.legend(handles=handles, loc="upper left", ncols=6, frameon=False, fontsize=10, borderaxespad=0)
+    if len(runs) > 1:
+        foot.text(0.012, 0.0, "* This fix corrected the problem being solved, so its row compares leads over random guessing and is not scored.",
+                  fontsize=9, color=MUTED, va="bottom")
     fig.savefig(path, facecolor="white")
     plt.close(fig)
-    print(f"Figure: {path.relative_to(ROOT)}")
+    print(f"Figure: {os.path.relpath(path, ROOT)}")
 
 
 def report(depth):
@@ -432,7 +615,7 @@ def report(depth):
         raise SystemExit("Nothing logged yet.")
     for i, instance in enumerate(INSTANCES):
         print_report(rows, instance)
-        plot_progress(rows, instance, depth, FIGURE if i == 0 else FIGURE.with_stem(f"progress_{instance}"))
+        plot_dashboard(rows, instance, depth, FIGURE if i == 0 else FIGURE.with_stem(f"progress_{instance}"))
 
 
 def main():
