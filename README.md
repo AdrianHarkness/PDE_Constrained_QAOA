@@ -30,19 +30,22 @@ This project demonstrates how to solve discretized partial differential equation
 ## Dependencies
 
 - Python 3.10+
-- All required Python packages are listed in `requirements.txt`.
+- [uv](https://docs.astral.sh/uv/getting-started/installation/)
+- All required Python packages are listed in `pyproject.toml`, with exact versions locked in `uv.lock`.
 - Key packages: `qiskit`, `qiskit-aer`, `qiskit-algorithms`, `qiskit-optimization`, `numpy`, `scipy`, `matplotlib`, `networkx`.
 
 Install dependencies with:
 ```bash
-pip install -r requirements.txt
+uv sync
 ```
+
+This creates `.venv/` with Python 3.11 (set in `.python-version`). Run the tests with `uv run pytest`.
 
 ## Running the Notebooks
 
 1. Ensure the required data files (e.g., `QUBO_4.mat`) are present in `ifiss3.6/`.
 2. Install dependencies as above.
-3. Open either notebook in Jupyter:
+3. Start Jupyter with `uv run jupyter lab` (or select the `.venv` kernel in your editor) and open either notebook:
    - `PDE_Penalty.ipynb` for the penalty approach.
    - `PDE_XY_Mixer.ipynb` for the XY-mixer approach.
 4. Run all cells to reproduce the results and plots.

@@ -1,0 +1,26 @@
+[project]
+name = "pde-constrained-qaoa"
+version = "0.1.0"
+description = "Solving discretized PDE-constrained optimization problems with QAOA"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "scipy",
+    "networkx>=3.2",
+    "matplotlib>=3.9",
+    "docplex>=2.28",
+    "cplex>=22.1.2",
+    # Qiskit (exact versions for compatibility)
+    "qiskit==2.3.1",
+    "qiskit-aer==0.17.2",
+    "qiskit-optimization==0.7.0",
+    "qiskit-ibm-runtime==0.46.0",
+]
+
+[dependency-groups]
+dev = [
+    "ipykernel",
+    "jupyter",
+    "pytest",
+]
