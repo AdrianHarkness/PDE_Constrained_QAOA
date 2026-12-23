@@ -1,4 +1,4 @@
-"""Training: the ramp of starting angles, the angle order Qiskit expects, and the optimizer. Run with: pytest"""
+"""Training: starting angles, the angle order Qiskit expects, cost scaling, and the optimizer. Run with: pytest"""
 
 import numpy as np
 import pytest
@@ -68,6 +68,84 @@ def test_qiskit_and_benchmark_start_from_the_same_state(case):
     assert expected @ model.cost < uniform < qiskit(flipped) @ model.cost
 
 
+def ising_rms(problem):
+    """sqrt(mean(J^2) + mean(h^2)) read off Qiskit's Ising operator."""
+    operator = problem.to_ising()[0]
+    size, coeffs = operator.paulis.z.sum(axis=1), operator.coeffs.real
+    keep = np.abs(coeffs) > 1e-9 * np.abs(coeffs).max()
+    return np.sqrt(sum(np.mean(coeffs[keep & (size == k)] ** 2) for k in (1, 2)))
+
+
+@pytest.mark.parametrize("instance, penalty, xy", [("QUBO_4", 2.0588, 0.0379), ("QUBO_3", 0.1567, 0.0753)])
+def test_cost_scale_is_the_typical_ising_coefficient(instance, penalty, xy):
+    Phi, M, Kinv, yd = helpers.load_pde_data(str(benchmark.ROOT / "ifiss3.6" / f"{instance}_corrected.mat"))
+    Q, q, c = helpers.generate_pde_qubo(M, Kinv, Phi, yd)
+    lam = helpers.compute_lambda(Q, q, c, S)
+    bqo = helpers.build_bqo(Q, q, c, S)
+    bqo.remove_linear_constraint("hamming_weight")
+    for problem, matrices, expected in (
+        (helpers.build_penalty_qubo(Q, q, c, S, lam), helpers.build_penalty_matrices(Q, q, c, S, lam), penalty),
+        (bqo, helpers.build_bqo_matrices(Q, q, c, S), xy),
+    ):
+        scale = helpers.cost_scale(*matrices[:2])
+        assert scale == pytest.approx(expected, abs=5e-5)
+        assert scale == pytest.approx(ising_rms(problem))
+
+
+def test_cost_scale_without_a_cost():
+    assert helpers.cost_scale(np.zeros((3, 3)), np.zeros(3)) == 1
+    assert helpers.cost_scale(np.eye(3) / 3, -np.ones(3) / 3) == 1  # u^2 - u is always 0
+
+
+def test_scale_cost_changes_only_the_size_of_the_cost():
+    bits = np.array(list(np.ndindex(*[2] * (N + S))))
+    f = lambda problem: np.array([problem.objective.evaluate(x) for x in bits])
+    problem = helpers.build_bqo(Q, q, c, S, constraint_sense="<=")
+    before = problem.prettyprint(), f(problem)
+    scaled = helpers.scale_cost(problem)
+    assert problem.prettyprint() == before[0]
+    np.testing.assert_array_equal(f(problem), before[1])
+
+    scale = helpers.cost_scale(*helpers.build_bqo_matrices(Q, q, c, S)[:2])
+    np.testing.assert_allclose(f(scaled) * scale, before[1])  # same order, same optimum
+    assert scaled.name == problem.name and scaled.objective.sense == problem.objective.sense
+    assert [v.name for v in scaled.variables] == [v.name for v in problem.variables]
+    limit, = scaled.linear_constraints
+    assert (limit.name, limit.sense.label, limit.rhs, limit.linear.to_dict()) == ("hamming_weight", "<=", S, dict.fromkeys(range(N + S), 1))
+
+    assert helpers.cost_scale(scaled.objective.quadratic.to_array(), scaled.objective.linear.to_array()) == pytest.approx(1)
+    np.testing.assert_allclose(f(helpers.scale_cost(helpers.build_bqo(50 * Q, 50 * q, 50 * c, S))), f(scaled))
+
+
+@pytest.mark.parametrize("case", [penalty_case, xy_case])
+def test_scaled_problem_matches_benchmark_at_physical_angles(case):
+    model, problem, circuits, index = case()
+    ansatz = QAOAAnsatz(helpers.scale_cost(problem).to_ising()[0], DEPTH, **circuits)
+    betas_first = helpers.qiskit_initial_point(DEPTH, np.random.default_rng(3))
+    gammas, betas = helpers.initial_angles(DEPTH, np.random.default_rng(3))
+    actual = Statevector(ansatz.assign_parameters(betas_first)).probabilities()[index]
+    np.testing.assert_allclose(actual, model.probabilities(np.r_[gammas / model.scale, betas]), atol=1e-10)
+    assert np.abs(actual - model.probabilities(np.r_[gammas, betas])).max() > 0.01
+
+
+def test_benchmark_trains_on_the_scaled_cost(monkeypatch):
+    class Optimizer:
+        def minimize(self, fun, x0):
+            self.start, self.value = x0, fun(x0)
+            return type("Result", (), {"x": x0})
+
+    optimizer = Optimizer()
+    monkeypatch.setattr(helpers, "training_optimizer", lambda: optimizer)
+    model = xy_case()[0]
+    monkeypatch.setitem(benchmark._problems, "I", (0, {"xy": model}))
+    _, scores = benchmark._run(("I", "xy", DEPTH, 3))
+    gammas, betas = helpers.initial_angles(DEPTH, np.random.default_rng(3))
+    physical = np.r_[gammas / model.scale, betas]
+    np.testing.assert_array_equal(optimizer.start, np.r_[gammas, betas])
+    assert optimizer.value == pytest.approx(model.cvar(physical, 0.25) / model.scale)
+    assert scores == pytest.approx(benchmark.score(model, model.probabilities(physical)))
+
+
 def test_depth_sweep_starts_from_the_ramp(monkeypatch):
     class Stop(Exception):
         pass
@@ -84,9 +162,20 @@ def test_depth_sweep_starts_from_the_ramp(monkeypatch):
 
     gammas, betas = helpers.initial_angles(DEPTH, np.random.RandomState(5))
     np.testing.assert_array_equal(start, np.r_[betas, gammas])
-    # The energy QAOA measures there (10,000 shots) is the exact one, which the other order would miss.
-    exact, swapped = (model.cvar(np.r_[pair], 0.25) - problem.to_ising()[1] for pair in ((gammas, betas), (betas, gammas)))
-    assert abs(energy - exact) < 0.1 * abs(swapped - exact)
+    # The energy QAOA measures there (10,000 shots) is the exact one of the scaled model,
+    # which the other order or the original cost would miss.
+    energy_at = lambda g, b, scale: (model.cvar(np.r_[g / scale, b], 0.25) - problem.to_ising()[1]) / scale
+    exact = energy_at(gammas, betas, model.scale)
+    for wrong in (energy_at(betas, gammas, model.scale), energy_at(gammas, betas, 1)):
+        assert abs(energy - exact) < 0.1 * abs(wrong - exact)
+
+
+def test_depth_sweep_accepts_a_constraint(monkeypatch):
+    monkeypatch.setattr(helpers, "training_optimizer", lambda: helpers.COBYLA(maxiter=4))
+    problem = helpers.build_bqo(Q, q, c, S, constraint_sense="<=")
+    (ar,), (feasibility,) = helpers.run_depth_sweep(problem, [1], 1.0, Q, q, c, S)
+    assert np.isfinite(ar) and 0 < feasibility <= 1
+    assert problem.get_num_linear_constraints() == 1
 
 
 def test_optimizer_stays_near_the_start():

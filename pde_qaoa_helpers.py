@@ -3,7 +3,7 @@ Shared utilities for PDE-constrained QAOA experiments.
 
 Sections:
     - Data Loading
-    - Problem Setup (QUBO generation, penalty, BQO)
+    - Problem Setup (QUBO generation, penalty, BQO, cost scaling)
     - QAOA Components (initial states, mixers, callbacks)
     - Execution (parallel optimizer runner)
     - Sample Processing & Analysis
@@ -12,6 +12,7 @@ Sections:
     - Landscape (statevector simulation)
 """
 
+import copy
 import math
 import time
 import concurrent.futures
@@ -191,6 +192,36 @@ def build_bqo(Q, q, c, s, constraint_sense="==", name="PDE constrained BQO"):
     )
     qp.minimize(constant=c_val, linear=padded_q, quadratic=padded_Q)
     return qp
+
+
+def cost_scale(Q, q):
+    """Typical Ising coefficient of u'Qu + q'u: sqrt(mean(J^2) + mean(h^2)) over the nonzero ones.
+
+    J_ij are the couplings and h_i the fields after u = (1 - z) / 2, as in to_ising().
+    A cost without any gives 1.
+    """
+    A = (Q + Q.T) / 2
+    J = A[np.triu_indices(len(q), 1)] / 2
+    h = -(q + A.sum(axis=1)) / 2
+    zero = 1e-9 * max(np.abs(A).max(), np.abs(q).max())  # rounding noise, qubits without a cost
+    total = sum(np.mean(v[np.abs(v) > zero] ** 2) for v in (J, h) if (np.abs(v) > zero).any())
+    return float(np.sqrt(total)) or 1.0
+
+
+def scale_cost(model):
+    """Copy of a QuadraticProgram with its objective divided by cost_scale, for training.
+
+    gamma multiplies the cost, so this makes the same angles mean the same for every model.
+    The best solution and the states QAOA can reach stay the same.
+    """
+    scaled = copy.deepcopy(model)
+    objective = scaled.objective
+    Q, q = objective.quadratic.to_array(), objective.linear.to_array()
+    scale = cost_scale(Q, q)
+    objective.constant /= scale
+    objective.linear = q / scale
+    objective.quadratic = Q / scale
+    return scaled
 
 
 # ============================================================
@@ -613,12 +644,14 @@ def run_depth_sweep(model, depths, optimal_value, Q, q, c, s,
                     model_name="", initial_state=None, mixer=None):
     """Run noiseless QAOA at each depth, computing conditional E[AR] and P(feasible).
 
-    Training minimizes *model*; samples are scored with the original objective (Q, q, c).
+    Training minimizes *model* with its cost scaled by scale_cost; samples are scored
+    with the original objective (Q, q, c).
 
     Returns (expected_ars, feas_probs).
     """
     expected_ars = []
     feas_probs = []
+    scaled_model = scale_cost(model)
 
     for p in depths:
         t0 = time.time()
@@ -642,7 +675,7 @@ def run_depth_sweep(model, depths, optimal_value, Q, q, c, s,
 
         qaoa = QAOA(**qaoa_kwargs)
         qaoa_opt = MinimumEigenOptimizer(qaoa)
-        result = qaoa_opt.solve(model)
+        result = qaoa_opt.solve(scaled_model)
         samples = process_samples(result.samples, Q, q, c)
         exp_ar, feas_prob = compute_conditional_expected_ar(samples, optimal_value, s)
 

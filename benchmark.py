@@ -12,8 +12,8 @@ Run once after every fix, then look at the dashboard in results/progress.png:
 The problem (Q, q, c, lambda, penalty matrices) comes from pde_qaoa_helpers.py, so
 fixes there are picked up. Circuits are simulated exactly, without shot or gate noise.
 Training copies run_depth_sweep through SETTINGS below: change it when run_depth_sweep
-changes. The starting angles and the optimizer come from the working tree, also with
---ref. Every stage uses the same seeds, so stages can be compared seed by seed.
+changes. The starting angles, the optimizer and the cost scaling come from the working
+tree, also with --ref. Every stage uses the same seeds, so stages can be compared seed by seed.
 
 Metrics, one row per run in results/benchmark_log.csv:
     feasibility    P(at most s sources on)
@@ -54,7 +54,7 @@ INSTANCES = ("QUBO_4", "QUBO_3")  # the first is the main one
 METHODS = ("penalty", "xy")
 DEPTHS = (1, 3, 5)
 SEEDS = range(10)
-SETTINGS = {"optimizer": "COBYLA(rhobeg=0.1,maxiter=250)", "cvar": 0.25, "init": "ramp[1,-0.6]+-20%", "cost_scale": 1}
+SETTINGS = {"optimizer": "COBYLA(rhobeg=0.1,maxiter=250)", "cvar": 0.25, "init": "ramp[1,-0.6]+-20%", "cost_scale": "rms(J,h)"}
 
 METRICS = ("feasibility", "ar_penalized", "ar_objective", "normalized_ar", "p_optimal")
 FIELDS = ("stage", "commit", "date", "settings", "instance", "method", "depth", "seed", "lambda") + METRICS + ("cnots",)
@@ -67,6 +67,13 @@ def initial_point(depth, rng):
     return np.concatenate(initial_angles(depth, rng))
 
 
+def cost_scale(Q, q):
+    """What run_depth_sweep divides the training cost by."""
+    from pde_qaoa_helpers import cost_scale
+
+    return cost_scale(Q, q)
+
+
 # ============================================================
 # Exact simulation
 # ============================================================
@@ -74,8 +81,9 @@ def initial_point(depth, rng):
 class Model:
     """One QAOA model restricted to the basis states it can reach.
 
-    cost   energy used in training      f      original objective of the sources
+    cost   energy, not scaled           f      original objective of the sources
     size   number of sources on         start  initial amplitudes
+    scale  training divides cost by it
     """
 
     def probabilities(self, angles):
@@ -99,6 +107,7 @@ class PenaltyModel(Model):
         self.n_qubits = len(q_total)
         bits = ((np.arange(2**self.n_qubits)[:, None] >> np.arange(self.n_qubits)) & 1).astype(float)
         self.cost = energies(bits, Q_total, q_total, c_total)
+        self.scale = cost_scale(Q_total, q_total)
         self.f = energies(bits[:, : len(q)], Q, q, c)
         self.size = bits[:, : len(q)].sum(axis=1)
         self.start = np.full(len(bits), len(bits) ** -0.5, dtype=complex)
@@ -128,6 +137,7 @@ class XYModel(Model):
         for row, on in enumerate(self.states):
             bits[row, list(on)] = 1
         self.cost = energies(bits, padded_Q, padded_q, c)
+        self.scale = cost_scale(padded_Q, padded_q)
         self.f = energies(bits[:, : len(q)], Q, q, c)
         self.size = bits[:, : len(q)].sum(axis=1)
         self.start = np.full(len(bits), len(bits) ** -0.5, dtype=complex)
@@ -238,14 +248,16 @@ def _init_worker(problems):
 
 
 def _run(job):
+    """Train on cost / scale, which is the same as using gamma / scale on the original cost."""
     from pde_qaoa_helpers import training_optimizer
 
     instance, method, depth, seed = job
     model = _problems[instance][1][method]
     x0 = initial_point(depth, np.random.default_rng(seed))
-    scale = SETTINGS["cost_scale"]
-    result = training_optimizer().minimize(lambda x: model.cvar(x, SETTINGS["cvar"]) / scale, x0)
-    return job, score(model, model.probabilities(result.x))
+    to_physical = np.repeat([1 / model.scale, 1], depth)  # gammas, betas
+    result = training_optimizer().minimize(
+        lambda x: model.cvar(x * to_physical, SETTINGS["cvar"]) / model.scale, x0)
+    return job, score(model, model.probabilities(result.x * to_physical))
 
 
 def git(*args):
@@ -517,13 +529,14 @@ def plot_dashboard(rows, instance, depth, path):
     right.set_xscale("log")
     costs = [middle(s, m, "cnots") for s in current for m in METHODS]
     right.set_xlim(min(costs) / 2, max(costs) * 4)
+    captions = {}
     for ax, metric_x, metric_y, direction in trade_offs:
         paths = {m: [(middle(s, m, metric_x), middle(s, m, metric_y)) for s in current] for m in METHODS}
         level = guess(rows, latest, instance, metric_y)
         ax.set_ylim(0, 1.05 if metric_y == "normalized_ar" else 1.25 * max(level, *(y for p in paths.values() for _, y in p)))
         ax.axhspan(0, level, color=SHADE, linewidth=0, zorder=0)
         ax.axhline(level, color=MUTED, linewidth=1.3, linestyle=dashes, zorder=1)
-        ax.annotate("worse than random guessing", (0.5, level), xycoords=ax.get_yaxis_transform(), xytext=(0, -6),
+        captions[ax] = ax.annotate("worse than random guessing", (0.5, level), xycoords=ax.get_yaxis_transform(), xytext=(0, -6),
                     textcoords="offset points", fontsize=9.5, color=MUTED, va="top", ha="center", zorder=2)
         for k, stage in enumerate(current):
             edge = [(direction * a, b) for a, b in frontier([(direction * paths[m][k][0], paths[m][k][1]) for m in METHODS])]
@@ -555,6 +568,7 @@ def plot_dashboard(rows, instance, depth, path):
             names += [(now, point, members) for _, point, members in clusters for now in [members is clusters[-1][2]]]
         # Latest names first; each takes the first position clear of the names and points already there.
         taken = [Bbox.from_bounds(*(ax.transData.transform(point) - 8), 16, 16) for _, point, _ in names]
+        taken.append(captions[ax].get_window_extent())
         frame = ax.get_window_extent()
         for now, point, members in sorted(names, key=lambda name: not name[0]):
             listed = members if len(members) < 5 else [*members[:2], "…", members[-1]]
