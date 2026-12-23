@@ -15,7 +15,6 @@ Sections:
 import math
 import time
 import concurrent.futures
-from itertools import combinations
 
 import numpy as np
 import scipy.io
@@ -24,7 +23,6 @@ import matplotlib.pyplot as plt
 
 from qiskit import QuantumCircuit
 from qiskit.circuit import Parameter
-from qiskit.circuit.library import Initialize
 from qiskit_aer import AerSimulator
 from qiskit_aer.primitives import SamplerV2
 from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
@@ -201,21 +199,33 @@ def build_bqo(Q, q, c, s, constraint_sense="==", name="PDE constrained BQO"):
 
 def prepare_dicke_state(n, s):
     """
-    Prepare a Dicke state with hamming weight s on n qubits.
-    Creates a uniform superposition over all states with exactly s qubits in |1⟩.
+    Dicke state: equal superposition of all n-qubit strings with exactly s ones.
+
+    Split-and-cyclic-shift circuit of Bärtschi & Eidenbenz (2019, arXiv:1904.07358):
+    O(n s) CNOTs, no ancillas, no resets.
     """
+    if not 0 <= s <= n:
+        raise ValueError(f"need 0 <= s <= n, got n={n}, s={s}")
+    ones = min(s, n - s)  # the cheaper of s ones and s zeros
     qc = QuantumCircuit(n)
-    
-    dicke_basis = list(combinations(range(n), s))
-    norm = 1 / math.sqrt(len(dicke_basis))
-    
-    state = [0] * (2**n)
-    for basis in dicke_basis:
-        index = sum([1 << (n - 1 - i) for i in basis])
-        state[index] = norm
-    
-    # Initialize the state (non-unitary operation, but works for initial state)
-    qc.initialize(state, list(range(n)))
+    for i in range(n - ones, n):
+        qc.x(i)
+    for m in range(n, 1, -1):  # split on qubit m-1, then continue on the first m-1 qubits
+        last = m - 1
+        for k in range(1, min(ones, m - 1) + 1):
+            target, control = m - k - 1, m - k
+            angle = 2 * math.acos(math.sqrt(k / m))
+            qc.cx(target, last)
+            if k == 1:
+                qc.cry(angle, last, target)
+            else:  # RY controlled on both control and last
+                for sign, ctrl in ((1, control), (-1, last), (1, control), (-1, last)):
+                    qc.ry(sign * angle / 4, target)
+                    qc.cx(ctrl, target)
+            qc.cx(target, last)
+    if ones < s:
+        for i in range(n):
+            qc.x(i)
     return qc
 
 

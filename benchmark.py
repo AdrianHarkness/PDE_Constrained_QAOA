@@ -552,7 +552,7 @@ def plot_dashboard(rows, instance, depth, path):
                                                             "linewidth": 1.8, "shrinkA": 7, "shrinkB": 9})
             at_edge = method == "xy" and ax is left
             for _, point, members in clusters:
-                span = f"fix {members[0]}" if len(members) == 1 else f"fixes {members[0]}–{members[-1]}"
+                span = f"fix {members[0]}" if len(members) == 1 else "fixes " + ", ".join(members if len(members) < 5 else [*members[:2], "…", members[-1]])
                 below = at_edge and members is not clusters[-1][2]  # clear of the latest label
                 ax.annotate(span.replace("fix original", "original"), point, xytext=(-11 if at_edge else 11, -18 if below else 10),
                             textcoords="offset points", ha="right" if at_edge else "left", fontsize=10,

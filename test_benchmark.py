@@ -42,9 +42,7 @@ def test_xy_model_matches_qiskit():
     index = [sum(1 << k for k in on) for on in model.states]
     amplitudes[index] = len(index) ** -0.5
     start.prepare_state(amplitudes)
-    reset_free = Statevector.from_instruction(start)
-    helper_state = helpers.prepare_dicke_state(total, S).data[0].operation.params
-    np.testing.assert_allclose(np.real(helper_state), np.real(reset_free.data), atol=1e-10)
+    np.testing.assert_allclose(Statevector(helpers.prepare_dicke_state(total, S)).data, amplitudes, atol=1e-10)
 
     expected = qiskit_probabilities(problem, start, helpers.build_ring_xy_mixer(total))
     np.testing.assert_allclose(model.probabilities(np.r_[GAMMAS, BETAS]), expected[index], atol=1e-10)
