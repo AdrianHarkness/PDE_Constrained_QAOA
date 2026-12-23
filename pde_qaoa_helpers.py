@@ -253,6 +253,24 @@ def build_full_xy_mixer(n_qubits, param_name="β"):
     return qc
 
 
+def initial_angles(depth, rng):
+    """Starting angles (gammas, betas): a linear ramp, each angle scaled by a random 0.8 to 1.2.
+
+    As in annealing, the cost is turned up (gamma to 1) while the mixer is turned down
+    (beta from -0.6 to 0). beta is negative because the start state is at (X mixer) or near
+    (ring XY mixer) the top of the mixer's spectrum, while the cost is minimized.
+    """
+    t = (np.arange(depth) + 0.5) / depth
+    jitter = rng.uniform(0.8, 1.2, 2 * depth)
+    return 1.0 * t * jitter[:depth], -0.6 * (1 - t) * jitter[depth:]
+
+
+def qiskit_initial_point(depth, rng):
+    """initial_angles as one array for QAOA(initial_point=...), which wants betas before gammas."""
+    gammas, betas = initial_angles(depth, rng)
+    return np.concatenate([betas, gammas])
+
+
 def make_callback(store):
     """Create a QAOA optimization callback that logs to *store*."""
     def callback(eval_count, parameters, value, metadata):
@@ -607,7 +625,7 @@ def run_depth_sweep(model, depths, optimal_value, Q, q, c, s,
             sampler=sampler,
             optimizer=SPSA(),
             reps=p,
-            initial_point=np.random.uniform(0, 2 * np.pi, 2 * p),
+            initial_point=qiskit_initial_point(p, np.random),
             aggregation=0.25,
             pass_manager=pm,
         )

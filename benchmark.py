@@ -11,9 +11,9 @@ Run once after every fix, then look at the dashboard in results/progress.png:
 
 The problem (Q, q, c, lambda, penalty matrices) comes from pde_qaoa_helpers.py, so
 fixes there are picked up. Circuits are simulated exactly, without shot or gate noise.
-Training copies run_depth_sweep through SETTINGS and initial_point below: change them
-when run_depth_sweep changes. Every stage uses the same seeds, so stages can be
-compared seed by seed.
+Training copies run_depth_sweep through SETTINGS below: change it when run_depth_sweep
+changes. The starting angles come from the working tree, also with --ref. Every stage
+uses the same seeds, so stages can be compared seed by seed.
 
 Metrics, one row per run in results/benchmark_log.csv:
     feasibility    P(at most s sources on)
@@ -54,15 +54,17 @@ INSTANCES = ("QUBO_4", "QUBO_3")  # the first is the main one
 METHODS = ("penalty", "xy")
 DEPTHS = (1, 3, 5)
 SEEDS = range(10)
-SETTINGS = {"optimizer": "SPSA", "cvar": 0.25, "init": "uniform[0,2pi]", "cost_scale": 1}
+SETTINGS = {"optimizer": "SPSA", "cvar": 0.25, "init": "ramp[1,-0.6]+-20%", "cost_scale": 1}
 
 METRICS = ("feasibility", "ar_penalized", "ar_objective", "normalized_ar", "p_optimal")
 FIELDS = ("stage", "commit", "date", "settings", "instance", "method", "depth", "seed", "lambda") + METRICS + ("cnots",)
 
 
 def initial_point(depth, rng):
-    """Starting angles (gammas, then betas), as in run_depth_sweep."""
-    return rng.uniform(0, 2 * np.pi, 2 * depth)
+    """Starting angles as in run_depth_sweep, but gammas first (Qiskit wants betas first)."""
+    from pde_qaoa_helpers import initial_angles
+
+    return np.concatenate(initial_angles(depth, rng))
 
 
 # ============================================================
@@ -501,7 +503,7 @@ def plot_dashboard(rows, instance, depth, path):
         ax.set_ylim(0 if metric == "p_optimal" else -0.02, ceiling)
         if len(runs) > 1:
             ax.text(0.012, 0.63, "wrong problem", transform=ax.transAxes, rotation=90, fontsize=9, color=MUTED, va="center")
-        ax.set_xticks(x, [s.replace(" ", "\n", 1) for s in stages] if len(stages) <= 5 else [number(s) for s in stages])
+        ax.set_xticks(x, [s.replace(" ", "\n", 1) for s in stages] if len(stages) <= 4 else [number(s) for s in stages])
         ax.tick_params(axis="x", labelsize=10)
         if percent:
             ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{100 * v:g}%"))
@@ -553,7 +555,7 @@ def plot_dashboard(rows, instance, depth, path):
             at_edge = method == "xy" and ax is left
             for _, point, members in clusters:
                 span = f"fix {members[0]}" if len(members) == 1 else "fixes " + ", ".join(members if len(members) < 5 else [*members[:2], "…", members[-1]])
-                below = at_edge and members is not clusters[-1][2]  # clear of the latest label
+                below = point[1] < points[-1][1] and members is not clusters[-1][2]  # clear of the latest label
                 ax.annotate(span.replace("fix original", "original"), point, xytext=(-11 if at_edge else 11, -18 if below else 10),
                             textcoords="offset points", ha="right" if at_edge else "left", fontsize=10,
                             fontweight="bold" if latest in current and number(latest) in members else "normal",
