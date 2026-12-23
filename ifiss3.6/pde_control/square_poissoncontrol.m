@@ -68,6 +68,9 @@ end
 % Initialise RHS vector corresponding to desired state
 Myhat = M*yhat_vec;
 
+% Keep the unmodified mass matrix for the QUBO export below
+M_qubo = M;
+
 % Enforce Dirichlet BCs on state, and zero Dirichlet BCs on adjoint
 [K,d] = nonzerobc_input(K,zeros(np,1),xy,bound,bc_nodes);
 [M,Myhat] = nonzerobc_input(M,Myhat,xy,bound,bc_nodes);
@@ -116,9 +119,14 @@ elseif iter_solve==1 % go to iterative method suite to solve system
     end
 end
 
+% Export QUBO data for K*y = M*Phi*u with y = 0 on the boundary. K now has
+% identity rows/cols at boundary nodes, so zeroing those in its inverse leaves
+% the inverse of the interior block. M is saved without the BC modification.
 Kinv=K\eye(size(K));
+Kinv(bound,:)=0; Kinv(:,bound)=0;
 
-save(sprintf("QUBO_%d.mat", problem), "Phi", "M", "Kinv", "yhat_vec");
+qubo = struct('Phi',Phi,'M',M_qubo,'Kinv',Kinv,'yhat_vec',yhat_vec);
+save(sprintf('QUBO_%d.mat', problem), '-struct', 'qubo');
 
 % Make contour and surface plots of solutions for state y and control u
 solplot_poissoncontrol(sol_y,sol_u,xy,x,y,77)

@@ -40,16 +40,45 @@ from qiskit_optimization.problems import QuadraticProgram
 # Data Loading
 # ============================================================
 
+def boundary_nodes(n_nodes):
+    """Boolean mask of the boundary nodes of a square, lexicographically ordered grid."""
+    side = math.isqrt(n_nodes)
+    if side**2 != n_nodes:
+        raise ValueError(f"Expected a square grid, got {n_nodes} nodes")
+    mask = np.ones((side, side), dtype=bool)
+    mask[1:-1, 1:-1] = False
+    return mask.ravel()
+
+
 def load_pde_data(mat_path):
     """Load PDE-QUBO data from a .mat file.
 
-    Returns (Phi, M, Kinv, yhat_vec) as dense NumPy arrays.
+    Returns (Phi, M, Kinv, yhat_vec) as dense NumPy arrays:
+        Phi      - source functions at the grid nodes, one column per binary variable
+        M        - mass matrix, without any boundary-condition modification
+        Kinv     - inverse of the interior stiffness block, zero in boundary rows/cols
+                   (so it is singular by design)
+        yhat_vec - desired state at the grid nodes
+
+    The states Kinv @ M @ Phi must vanish on the boundary. Files exported before
+    this was fixed (QUBO_3.mat, QUBO_4.mat) have identity boundary rows in M and
+    Kinv instead, which makes the states equal Phi there; they raise ValueError.
     """
     data = scipy.io.loadmat(mat_path)
     Phi = np.array(data["Phi"])
     M = np.array(data["M"].toarray())
     Kinv = np.array(data["Kinv"])
     yhat_vec = np.array(data["yhat_vec"]).squeeze()
+
+    states = np.abs(Kinv @ M @ Phi)
+    boundary_max = states[boundary_nodes(len(Phi))].max()
+    if boundary_max > 1e-10 * states.max():
+        raise ValueError(
+            f"{mat_path}: states Kinv @ M @ Phi reach {boundary_max:.3g} on the boundary "
+            "but must be 0 there. This is an old-format file whose M and Kinv have "
+            "identity boundary rows. Load the matching *_corrected.mat file instead, "
+            "or create it with correct_qubo_data.py."
+        )
     return Phi, M, Kinv, yhat_vec
 
 
@@ -58,7 +87,10 @@ def load_pde_data(mat_path):
 # ============================================================
 
 def generate_pde_qubo(M, Kinv, Phi, yd):
-    """Build quadratic objective matrices Q, q, c from PDE matrices."""
+    """Build Q, q, c with u'Qu + q'u + c = 1/2 (y - yd)' M (y - yd), y = Kinv M Phi u.
+
+    Expects M and Kinv as returned by load_pde_data (unmodified M, zero-padded Kinv).
+    """
     Q = np.array(0.5 * (Phi.T @ M @ Kinv @ M @ Kinv @ M @ Phi))
     q = np.array(0.5 * (-(yd.T @ M @ Kinv @ M @ Phi).T - (Phi.T @ M @ Kinv.T @ M @ yd)))
     c = np.array(0.5 * yd.T @ M @ yd)
