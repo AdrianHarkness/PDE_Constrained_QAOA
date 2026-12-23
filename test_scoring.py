@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from qiskit_optimization.optimizers import SPSA
+from qiskit_optimization.optimizers import COBYLA
 
 import pde_qaoa_helpers as helpers
 
@@ -72,7 +72,7 @@ def test_infeasible_sample_is_not_reported_as_best():
 
 
 def test_depth_sweep_scores_without_penalty(monkeypatch):
-    monkeypatch.setattr(helpers, "SPSA", lambda: SPSA(maxiter=2, learning_rate=0.1, perturbation=0.1))
+    monkeypatch.setattr(helpers, "training_optimizer", lambda: COBYLA(rhobeg=0.1, maxiter=5))
     np.random.seed(0)
 
     ars, feasibilities = helpers.run_depth_sweep(

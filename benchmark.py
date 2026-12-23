@@ -12,8 +12,8 @@ Run once after every fix, then look at the dashboard in results/progress.png:
 The problem (Q, q, c, lambda, penalty matrices) comes from pde_qaoa_helpers.py, so
 fixes there are picked up. Circuits are simulated exactly, without shot or gate noise.
 Training copies run_depth_sweep through SETTINGS below: change it when run_depth_sweep
-changes. The starting angles come from the working tree, also with --ref. Every stage
-uses the same seeds, so stages can be compared seed by seed.
+changes. The starting angles and the optimizer come from the working tree, also with
+--ref. Every stage uses the same seeds, so stages can be compared seed by seed.
 
 Metrics, one row per run in results/benchmark_log.csv:
     feasibility    P(at most s sources on)
@@ -54,7 +54,7 @@ INSTANCES = ("QUBO_4", "QUBO_3")  # the first is the main one
 METHODS = ("penalty", "xy")
 DEPTHS = (1, 3, 5)
 SEEDS = range(10)
-SETTINGS = {"optimizer": "SPSA", "cvar": 0.25, "init": "ramp[1,-0.6]+-20%", "cost_scale": 1}
+SETTINGS = {"optimizer": "COBYLA(rhobeg=0.1,maxiter=250)", "cvar": 0.25, "init": "ramp[1,-0.6]+-20%", "cost_scale": 1}
 
 METRICS = ("feasibility", "ar_penalized", "ar_objective", "normalized_ar", "p_optimal")
 FIELDS = ("stage", "commit", "date", "settings", "instance", "method", "depth", "seed", "lambda") + METRICS + ("cnots",)
@@ -238,15 +238,13 @@ def _init_worker(problems):
 
 
 def _run(job):
-    from qiskit_optimization.optimizers import SPSA
-    from qiskit_optimization.utils import algorithm_globals
+    from pde_qaoa_helpers import training_optimizer
 
     instance, method, depth, seed = job
     model = _problems[instance][1][method]
-    algorithm_globals.random_seed = seed
     x0 = initial_point(depth, np.random.default_rng(seed))
     scale = SETTINGS["cost_scale"]
-    result = SPSA().minimize(lambda x: model.cvar(x, SETTINGS["cvar"]) / scale, x0)
+    result = training_optimizer().minimize(lambda x: model.cvar(x, SETTINGS["cvar"]) / scale, x0)
     return job, score(model, model.probabilities(result.x))
 
 
@@ -384,7 +382,7 @@ def as_percent(share):
 
 
 def against_guessing(odds):
-    return f"{odds:.1f}× as often as" if odds >= 1 else f"{1 / odds:.0f}× less often than" if odds > 0 else "never, unlike"
+    return f"{odds:.1f}× as often as" if odds >= 1 else f"{1 / odds:.2g}× less often than" if odds > 0 else "never, unlike"
 
 
 def frontier(points):
@@ -422,6 +420,7 @@ def plot_dashboard(rows, instance, depth, path):
     from matplotlib.patches import Patch
     from matplotlib.patheffects import withStroke
     from matplotlib.ticker import FuncFormatter, PercentFormatter
+    from matplotlib.transforms import Bbox
 
     stages = list(dict.fromkeys(r["stage"] for r in rows))
     latest = stages[-1]
@@ -537,6 +536,7 @@ def plot_dashboard(rows, instance, depth, path):
             ax.plot(*zip(*corners), color=INK if now else BASE, linewidth=1.6 if now else 1, zorder=2.5 if now else 2.2)
     fig.canvas.draw()  # settles the layout, which decides which points and labels overlap
     for ax, metric_x, metric_y, direction in trade_offs:
+        names = []
         for method in METHODS:
             points = [(middle(s, method, metric_x), middle(s, method, metric_y)) for s in current]
             clusters = []
@@ -552,14 +552,21 @@ def plot_dashboard(rows, instance, depth, path):
             for (_, a, _), (_, b, _) in zip(clusters, clusters[1:]):
                 ax.annotate("", b, a, zorder=3, arrowprops={"arrowstyle": "->", "color": COLORS[method], "alpha": 0.6,
                                                             "linewidth": 1.8, "shrinkA": 7, "shrinkB": 9})
-            at_edge = method == "xy" and ax is left
-            for _, point, members in clusters:
-                span = f"fix {members[0]}" if len(members) == 1 else "fixes " + ", ".join(members if len(members) < 5 else [*members[:2], "…", members[-1]])
-                below = point[1] < points[-1][1] and members is not clusters[-1][2]  # clear of the latest label
-                ax.annotate(span.replace("fix original", "original"), point, xytext=(-11 if at_edge else 11, -18 if below else 10),
-                            textcoords="offset points", ha="right" if at_edge else "left", fontsize=10,
-                            fontweight="bold" if latest in current and number(latest) in members else "normal",
-                            path_effects=halo, zorder=6)
+            names += [(now, point, members) for _, point, members in clusters for now in [members is clusters[-1][2]]]
+        # Latest names first; each takes the first position clear of the names and points already there.
+        taken = [Bbox.from_bounds(*(ax.transData.transform(point) - 8), 16, 16) for _, point, _ in names]
+        frame = ax.get_window_extent()
+        for now, point, members in sorted(names, key=lambda name: not name[0]):
+            listed = members if len(members) < 5 else [*members[:2], "…", members[-1]]
+            text = ("fix " if len(members) == 1 else "fixes ") + ", ".join(listed)
+            label = ax.annotate(text.replace("fix original", "original"), point, xytext=(11, 14), textcoords="offset points", fontsize=10,
+                                fontweight="bold" if now else "normal", path_effects=halo, zorder=6, va="center")
+            for dx, dy in [(11, 14), (-11, 14), (11, -14), (-11, -14), (14, 0), (-14, 0), (11, 28), (-11, 28), (11, -28), (-11, -28)]:
+                label.set(position=(dx, dy), ha="left" if dx > 0 else "right")
+                box = label.get_window_extent()
+                if not box.count_overlaps(taken) and frame.x0 <= box.x0 and box.x1 <= frame.x1 and frame.y0 <= box.y0:
+                    break
+            taken.append(box)
     left.set_xlabel("feasibility")
     left.set_ylabel("approximation ratio (normalized)")
     left.xaxis.set_major_formatter(PercentFormatter(1))

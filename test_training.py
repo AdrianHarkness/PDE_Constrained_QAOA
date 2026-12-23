@@ -1,4 +1,4 @@
-"""Starting angles for training: the ramp itself, and the angle order Qiskit expects. Run with: pytest"""
+"""Training: the ramp of starting angles, the angle order Qiskit expects, and the optimizer. Run with: pytest"""
 
 import numpy as np
 import pytest
@@ -75,7 +75,7 @@ def test_depth_sweep_starts_from_the_ramp(monkeypatch):
     def optimizer(fun, x0, **_):
         raise Stop(x0, fun(x0))
 
-    monkeypatch.setattr(helpers, "SPSA", lambda: optimizer)
+    monkeypatch.setattr(helpers, "training_optimizer", lambda: optimizer)
     np.random.seed(5)
     model, problem, _, _ = penalty_case()
     with pytest.raises(Stop) as stopped:
@@ -87,3 +87,18 @@ def test_depth_sweep_starts_from_the_ramp(monkeypatch):
     # The energy QAOA measures there (10,000 shots) is the exact one, which the other order would miss.
     exact, swapped = (model.cvar(np.r_[pair], 0.25) - problem.to_ising()[1] for pair in ((gammas, betas), (betas, gammas)))
     assert abs(energy - exact) < 0.1 * abs(swapped - exact)
+
+
+def test_optimizer_stays_near_the_start():
+    points = []
+
+    def rosenbrock(x):  # slow to minimize, so the evaluation limit matters
+        points.append(np.copy(x))
+        return np.sum(100 * (x[1:] - x[:-1] ** 2) ** 2 + (1 - x[:-1]) ** 2)
+
+    x0 = helpers.qiskit_initial_point(DEPTH, NoJitter)
+    helpers.training_optimizer().minimize(rosenbrock, x0)
+    first = np.abs(np.array(points[: len(x0) + 1]) - x0)
+    np.testing.assert_array_equal(points[0], x0)
+    assert first.max() == pytest.approx(0.1)  # COBYLA's own default is 1
+    assert len(points) == 250

@@ -29,7 +29,7 @@ from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 from qiskit_ibm_runtime.fake_provider import FakeAlmadenV2
 
 from qiskit_optimization.minimum_eigensolvers import QAOA, NumPyMinimumEigensolver
-from qiskit_optimization.optimizers import COBYLA, SPSA
+from qiskit_optimization.optimizers import COBYLA
 from qiskit_optimization.algorithms import MinimumEigenOptimizer
 from qiskit_optimization.problems import QuadraticProgram
 
@@ -269,6 +269,12 @@ def qiskit_initial_point(depth, rng):
     """initial_angles as one array for QAOA(initial_point=...), which wants betas before gammas."""
     gammas, betas = initial_angles(depth, rng)
     return np.concatenate([betas, gammas])
+
+
+def training_optimizer():
+    """Optimizer for the angles. Its first step (0.1 per angle) is small enough to keep the
+    ramp start, and 250 evaluations is about what SPSA uses by default."""
+    return COBYLA(rhobeg=0.1, maxiter=250)
 
 
 def make_callback(store):
@@ -623,7 +629,7 @@ def run_depth_sweep(model, depths, optimal_value, Q, q, c, s,
 
         qaoa_kwargs = dict(
             sampler=sampler,
-            optimizer=SPSA(),
+            optimizer=training_optimizer(),
             reps=p,
             initial_point=qiskit_initial_point(p, np.random),
             aggregation=0.25,
