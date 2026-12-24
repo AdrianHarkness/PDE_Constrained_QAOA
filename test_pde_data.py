@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import scipy.io
 
+from build_qubo_data import save_or_compare
 from pde_qaoa_helpers import generate_pde_qubo, load_pde_data
 
 DATA_DIR = Path(__file__).resolve().parent / "ifiss3.6"
@@ -60,6 +61,28 @@ def test_sources_and_target_unchanged(name, data):
     old = scipy.io.loadmat(DATA_DIR / f"{name}.mat")
     np.testing.assert_array_equal(data[0], old["Phi"])
     np.testing.assert_array_equal(data[3], old["yhat_vec"].squeeze())
+
+
+@pytest.mark.parametrize("instance, n_sources", [("QUBO_3", 12), ("QUBO_4", 16)])
+def test_saved_positions_rebuild_sources(instance, n_sources):
+    x, y = np.loadtxt(DATA_DIR / f"{instance}_sources.csv", delimiter=",", skiprows=1, unpack=True)
+    assert len(x) == n_sources
+    assert min(x.min(), y.min()) >= 0.1 and max(x.max(), y.max()) <= 0.9
+    Phi = load_pde_data(DATA_DIR / f"{instance}_corrected.mat")[0]
+    rebuilt = np.exp(-((X[:, None] - x) ** 2) - (Y[:, None] - y) ** 2)
+    np.testing.assert_allclose(rebuilt, Phi, rtol=0, atol=1e-14)
+
+
+def test_build_script_reproduces_the_data(name, data, tmp_path, capsys):
+    path = tmp_path / f"{name}_corrected.mat"
+    save_or_compare(name, path)
+    for new, old in zip(load_pde_data(path), data, strict=True):
+        np.testing.assert_allclose(new, old, rtol=0, atol=1e-13)
+
+    written = path.read_bytes()
+    save_or_compare(name, path)
+    assert "left unchanged" in capsys.readouterr().out
+    assert path.read_bytes() == written
 
 
 def test_qubo_matches_direct_evaluation(data):
