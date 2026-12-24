@@ -9,7 +9,7 @@ Sections:
     - Sample Processing & Analysis
     - Plotting
     - Depth Sweep & Resource Estimation
-    - Landscape (statevector simulation)
+    - Landscape at depth 1 (exact simulation)
 """
 
 import copy
@@ -17,15 +17,17 @@ import math
 import time
 import concurrent.futures
 from itertools import combinations
+from types import SimpleNamespace
 
 import numpy as np
 import scipy.io
 from scipy.optimize import minimize as scipy_minimize
 import matplotlib.pyplot as plt
-from matplotlib.colors import to_rgb
+from matplotlib import patheffects as path_effects
+from matplotlib.colors import LogNorm, Normalize, to_rgb
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
-from matplotlib.ticker import MaxNLocator, MultipleLocator, PercentFormatter
+from matplotlib.ticker import LogLocator, MaxNLocator, MultipleLocator, NullLocator, PercentFormatter, StrMethodFormatter
 
 from qiskit import QuantumCircuit
 from qiskit.circuit import Parameter
@@ -893,6 +895,58 @@ def plot_depth_comparison(depths, sweeps, guess, title="", save_path=None):
     return _finish(fig, save_path)
 
 
+def plot_landscapes(gammas, betas, models, title="", save_path=None):
+    """Mean cost (top) and chance of the optimum (bottom) over the depth-1 angles, one column per model.
+
+    *models*: name -> dict with maps (from evaluate), points (from landscape_points) and
+    guess, the values of "cost" and "p_optimal" that random guessing reaches.
+    Yellow is good in every panel.
+    """
+    looks = {  # hollow markers, so that points on top of each other stay visible
+        "Start of training": dict(marker="o", markersize=19),
+        "End of training": dict(marker="x", markersize=5),
+        "Lowest cost on the map": dict(marker="s", markersize=11),
+        "Best chance on the map": dict(marker="^", markersize=9),
+    }
+    outline = [path_effects.Stroke(linewidth=3.5, foreground="white"), path_effects.Normal()]
+
+    fig, axes = plt.subplots(2, len(models), figsize=(6.6 * len(models), 8.6), dpi=150,
+                             squeeze=False, layout="constrained", sharex=True, sharey=True)
+    for column, (name, model) in zip(axes.T, models.items()):
+        for ax, key, label in zip(column, ("cost", "p_optimal"), ("Mean cost", "Chance of the optimum")):
+            values, guess = model["maps"][key], model["guess"][key]
+            low, high = min(values.min(), guess), max(values.max(), guess)
+            log = key == "cost" and high > 10 * low
+            image = ax.pcolormesh(gammas, betas, values, cmap="viridis_r" if key == "cost" else "viridis",
+                                  norm=LogNorm(low, high) if log else Normalize(low, high if key == "cost" else 1.03 * high))
+            bar = fig.colorbar(image, ax=ax, label=label + (" (log scale)" if log else ""))
+            bar.ax.axhline(guess, color="white", linewidth=4)
+            bar.ax.axhline(guess, color=INK, linewidth=1.5, linestyle=(0, (2, 1)))
+            if key == "p_optimal":
+                _percent(bar.ax.yaxis)
+                if values.max() > guess:
+                    ax.contour(gammas, betas, values, [guess], colors="white", linewidths=0.8, linestyles="dashed")
+            elif log:
+                bar.ax.yaxis.set_major_locator(LogLocator(subs=(1, 2, 5)))
+                bar.ax.yaxis.set_major_formatter(StrMethodFormatter("{x:g}"))
+                bar.ax.yaxis.set_minor_locator(NullLocator())
+            for point, (gamma, beta) in model["points"].items():
+                ax.plot(gamma, beta, linestyle="none", markerfacecolor="none", markeredgecolor=INK,
+                        markeredgewidth=1.6, path_effects=outline, clip_on=False, **looks[point])
+        column[0].set_title(name, fontsize=12, fontweight="bold", loc="left")
+        column[1].set_xlabel(r"$\gamma$ (cost angle, in training units)")
+    for ax in axes[:, 0]:
+        ax.set_ylabel(r"$\beta$ (mixer angle)")
+        ax.set_yticks(np.pi / 4 * np.arange(-2, 3), [r"$-\pi/2$", r"$-\pi/4$", "0", r"$\pi/4$", r"$\pi/2$"])
+
+    handles = [Line2D([], [], linestyle="none", markerfacecolor="none", markeredgecolor=INK,
+                      markeredgewidth=1.6, label=point, **look | {"markersize": 0.7 * look["markersize"]}) for point, look in looks.items()]
+    handles.append(Line2D([], [], color=INK, linewidth=1.5, linestyle=(0, (2, 1)), label="Random guessing"))
+    fig.legend(handles=handles, loc="outside lower center", ncols=5, frameon=False, fontsize=9)
+    fig.suptitle(title, x=0.01, ha="left", fontsize=13, fontweight="bold")
+    return _finish(fig, save_path)
+
+
 # ============================================================
 # Depth Sweep & Resource Estimation
 # ============================================================
@@ -995,7 +1049,7 @@ def estimate_resources(model, depths, model_name, initial_state=None, mixer=None
 
 
 # ============================================================
-# Landscape (statevector simulation, no Qiskit needed at runtime)
+# Landscape at depth 1 (exact simulation, no Qiskit needed at runtime)
 # ============================================================
 
 def precompute_costs(Q_mat, q_vec, const, n_qubits):
@@ -1017,49 +1071,108 @@ def apply_rx_all(state, theta, n_qubits):
     return state
 
 
-def apply_xy_gate(state, theta, q0, q1, n_qubits):
-    """Combined RYY(theta) @ RXX(theta) on qubits (q0, q1).
+def _optimal_choices(Q, q, c, s):
+    """The best feasible choices of sources (more than one if tied), as rows of 0/1."""
+    choices, f = feasible_choices(Q, q, c, s)
+    return choices[np.isclose(f, f.min(), rtol=1e-9)]
 
-    Identity on |00>, |11>; rotation by theta in |01> <-> |10> subspace.
+
+def penalty_landscape(Q, q, c, s, lam):
+    """Depth-1 penalty QAOA (uniform start, X mixer) as a function of its angles.
+
+    Returns evaluate(gammas, betas) -> {"cost", "p_optimal"}, each of shape (betas, gammas):
+    the mean cost including the penalty, and the chance to sample the best feasible choice.
+    gamma multiplies the cost divided by cost_scale, as in training.
     """
-    if q0 > q1:
-        q0, q1 = q1, q0
-    ct, st = np.cos(theta), np.sin(theta)
-    sv = state.reshape(2**(n_qubits - q1 - 1), 2, 2**(q1 - q0 - 1), 2, 2**q0)
-    old_01, old_10 = sv[:, 0, :, 1, :].copy(), sv[:, 1, :, 0, :].copy()
-    sv[:, 0, :, 1, :] = ct * old_01 - 1j * st * old_10
-    sv[:, 1, :, 0, :] = -1j * st * old_01 + ct * old_10
-    return state
+    Q_total, q_total, c_total, n_qubits = build_penalty_matrices(Q, q, c, s, lam)
+    costs = precompute_costs(Q_total, q_total, c_total, n_qubits)
+    scale = cost_scale(Q_total, q_total)
+    index = np.arange(2**n_qubits)
+    # The best choices with any value of the slack bits, and how many bits every state differs from each
+    targets = [int(u @ 2 ** np.arange(len(q))) + (slack << len(q))
+               for u in _optimal_choices(Q, q, c, s) for slack in range(2 ** (n_qubits - len(q)))]
+    distances = [sum((index ^ target) >> k & 1 for k in range(n_qubits)) for target in targets]
+    d = np.arange(n_qubits + 1)
+
+    def waves(betas):
+        return np.stack([np.ones(len(betas)), np.cos(2 * betas), np.sin(2 * betas),
+                         np.cos(4 * betas), np.sin(4 * betas)], axis=1)
+
+    def evaluate(gammas, betas):
+        gammas, betas = np.atleast_1d(gammas), np.atleast_1d(betas)
+        # The cost is quadratic, so its mean is exactly a combination of these five waves in beta:
+        # five values of beta fix the whole column.
+        few = len(betas) <= 5
+        simulated = betas if few else np.arange(5) * np.pi / 5
+        columns = np.zeros((len(simulated), len(gammas)))
+        p_optimal = np.zeros((len(betas), len(gammas)))
+        # Amplitude of a target: every differing bit gives -i sin(beta), every equal bit cos(beta)
+        flips = np.cos(betas)[:, None] ** (n_qubits - d) * (-1j * np.sin(betas)[:, None]) ** d
+        for j, gamma in enumerate(gammas):
+            phased = np.exp(-1j * gamma / scale * costs) / np.sqrt(len(costs))
+            for i, beta in enumerate(simulated):
+                columns[i, j] = np.abs(apply_rx_all(phased.copy(), 2 * beta, n_qubits)) ** 2 @ costs
+            for distance in distances:
+                sums = (np.bincount(distance, phased.real, n_qubits + 1)
+                        + 1j * np.bincount(distance, phased.imag, n_qubits + 1))
+                p_optimal[:, j] += np.abs(flips @ sums) ** 2
+        cost = columns if few else waves(betas) @ np.linalg.solve(waves(simulated), columns)
+        return {"cost": cost, "p_optimal": p_optimal}
+
+    return evaluate
 
 
-def landscape_penalty(costs, n_qubits, gamma_range, beta_range):
-    """P=1 penalty QAOA landscape: |+>^n initial state, product-RX mixer."""
-    N = 2**n_qubits
-    init = np.full(N, 1.0 / np.sqrt(N), dtype=complex)
-    landscape = np.zeros((len(beta_range), len(gamma_range)))
+def xy_landscape(Q, q, c, s):
+    """Depth-1 XY QAOA (Dicke start, ring XY mixer) as a function of its angles, like penalty_landscape.
 
-    for i, bv in enumerate(beta_range):
-        for j, gv in enumerate(gamma_range):
-            state = init * np.exp(-1j * gv * costs)
-            state = apply_rx_all(state, 2 * bv, n_qubits)
-            landscape[i, j] = np.abs(state) ** 2 @ costs
-    return landscape
+    The mixer keeps the number of ones, so only the bitstrings with exactly s ones are simulated.
+    """
+    padded_Q, padded_q, const, n_qubits = build_bqo_matrices(Q, q, c, s)
+    states = list(combinations(range(n_qubits), s))
+    index = {on: row for row, on in enumerate(states)}
+    bits = np.zeros((len(states), n_qubits))
+    for row, on in enumerate(states):
+        bits[row, list(on)] = 1
+    costs = np.array([original_objective(x, padded_Q, padded_q, const) for x in bits])
+    scale = cost_scale(padded_Q, padded_q)
+    optimal = np.any([(bits[:, :len(q)] == u).all(axis=1) for u in _optimal_choices(Q, q, c, s)], axis=0)
+    # For every gate of build_ring_xy_mixer, in its order, the pairs of states it mixes
+    swaps = []
+    for a in range(n_qubits):
+        b = (a + 1) % n_qubits
+        swaps.append(np.array([(row, index[tuple(sorted(set(on) - {a} | {b}))])
+                               for on, row in index.items() if a in on and b not in on]).T)
+
+    def evaluate(gammas, betas):
+        gammas, betas = np.atleast_1d(gammas), np.atleast_1d(betas)
+        phased = np.exp(-1j * np.outer(costs, gammas) / scale) / np.sqrt(len(costs))
+        cost, p_optimal = np.zeros((2, len(betas), len(gammas)))
+        for i, beta in enumerate(betas):
+            psi, cos, sin = phased.copy(), np.cos(2 * beta), -1j * np.sin(2 * beta)
+            for one, other in swaps:
+                psi[one], psi[other] = cos * psi[one] + sin * psi[other], sin * psi[one] + cos * psi[other]
+            probability = np.abs(psi) ** 2
+            cost[i], p_optimal[i] = costs @ probability, probability[optimal].sum(axis=0)
+        return {"cost": cost, "p_optimal": p_optimal}
+
+    return evaluate
 
 
-def landscape_xy_mixer(costs, n_qubits, s, gamma_range, beta_range):
-    """P=1 XY-mixer QAOA landscape: weight-s initial state, ring XY mixer."""
-    N = 2**n_qubits
-    init_index = (1 << s) - 1
-    init = np.zeros(N, dtype=complex)
-    init[init_index] = 1.0
+def landscape_points(evaluate, gammas, betas, maps):
+    """Angles (gamma, beta) worth marking: start and end of training, and the best points of *maps*.
 
-    edges = [(idx, (idx + 1) % n_qubits) for idx in range(n_qubits)]
-    landscape = np.zeros((len(beta_range), len(gamma_range)))
+    Training is training_optimizer on the exact mean cost, from the middle of the random
+    starting angles that initial_angles draws.
+    """
+    no_jitter = SimpleNamespace(uniform=lambda low, high, size: np.full(size, (low + high) / 2))
+    start = np.concatenate(initial_angles(1, no_jitter))
+    cost = lambda x: evaluate(x[1], x[0])["cost"].item()
+    end = training_optimizer().minimize(cost, start[::-1]).x[::-1]  # betas first, as in Qiskit
 
-    for i, bv in enumerate(beta_range):
-        for j, gv in enumerate(gamma_range):
-            state = init * np.exp(-1j * gv * costs)
-            for q0, q1 in edges:
-                state = apply_xy_gate(state, 2 * bv, q0, q1, n_qubits)
-            landscape[i, j] = np.abs(state) ** 2 @ costs
-    return landscape
+    def on_map(position):
+        row, column = np.unravel_index(position, maps["cost"].shape)
+        return gammas[column], betas[row]
+
+    return {"Start of training": tuple(start), "End of training": tuple(end),
+            "Lowest cost on the map": on_map(maps["cost"].argmin()),
+            "Best chance on the map": on_map(maps["p_optimal"].argmax())}
