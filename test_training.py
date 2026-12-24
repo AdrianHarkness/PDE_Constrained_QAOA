@@ -156,7 +156,7 @@ def test_depth_sweep_starts_from_the_ramp(monkeypatch):
     monkeypatch.setattr(helpers, "training_optimizer", lambda: optimizer)
     model, problem, _, _ = penalty_case()
     with pytest.raises(Stop) as stopped:
-        helpers.run_depth_sweep(problem, [DEPTH], 1.0, Q, q, c, S, seeds=[5])
+        helpers.run_depth_sweep(problem, [DEPTH], Q, q, c, S, seeds=[5])
     start, energy = stopped.value.args
 
     gammas, betas = helpers.initial_angles(DEPTH, np.random.default_rng(5))
@@ -172,19 +172,19 @@ def test_depth_sweep_starts_from_the_ramp(monkeypatch):
 def test_depth_sweep_accepts_a_constraint(monkeypatch):
     monkeypatch.setattr(helpers, "training_optimizer", lambda: helpers.COBYLA(maxiter=4))
     problem = helpers.build_bqo(Q, q, c, S, constraint_sense="<=")
-    ar, feasibility = helpers.run_depth_sweep(problem, [1], 1.0, Q, q, c, S, seeds=[0])
-    assert np.isfinite(ar).all() and 0 < feasibility <= 1
+    result = helpers.run_depth_sweep(problem, [1], Q, q, c, S, seeds=[0])
+    assert np.isfinite(result["ar"]).all() and 0 < result["feasibility"] <= 1
     assert problem.get_num_linear_constraints() == 1
 
 
 def test_depth_sweep_is_reproducible(monkeypatch):
     monkeypatch.setattr(helpers, "training_optimizer", lambda: helpers.COBYLA(maxiter=4))
     problem = penalty_case()[1]
-    sweep = lambda depths, seeds: np.array(helpers.run_depth_sweep(problem, depths, 1.0, Q, q, c, S, seeds=seeds))
+    sweep = lambda depths, seeds: np.array(list(helpers.run_depth_sweep(problem, depths, Q, q, c, S, seeds=seeds).values()))
     np.random.seed(0)
     first = sweep([1, 2], range(3))
     np.random.seed(1)
-    assert first.shape == (2, 2, 3)  # metric, depth, seed
+    assert first.shape == (4, 2, 3)  # metric, depth, seed
     np.testing.assert_array_equal(sweep([1, 2], range(3)), first)
     np.testing.assert_array_equal(sweep([2], [1]), first[:, 1:, 1:2])  # a run does not depend on the others
     assert all(len(set(row)) == 3 for row in first.reshape(-1, 3))
@@ -200,7 +200,7 @@ def test_every_sampler_call_has_its_own_seed(monkeypatch):
 
     monkeypatch.setattr(helpers.AerSimulator, "run", record)
     monkeypatch.setattr(helpers, "training_optimizer", lambda: helpers.COBYLA(maxiter=6))
-    sweep = lambda: helpers.run_depth_sweep(penalty_case()[1], [1, 2], 1.0, Q, q, c, S, seeds=range(2))
+    sweep = lambda: helpers.run_depth_sweep(penalty_case()[1], [1, 2], Q, q, c, S, seeds=range(2))
     sweep()
     first = used.copy()
     used.clear()
@@ -222,6 +222,14 @@ def test_depth_sweep_plot():
             assert (y.min(), y.max()) == (row.min(), row.max())
         assert [text.get_text() for text in ax.texts] == [f"{v:.3f}" for v in np.median(values, axis=1)]
         assert "median and range of 3 seeds" in ax.get_title()
+    guess = {"ar": 0.8, "feasibility": 0.1, "normalized_ar": 0.7, "p_optimal": 0.2}
+    fig = helpers.plot_depth_sweep(depths, ar, ar / 2, guess=guess)
+    assert [ax.lines[1].get_ydata()[0] for ax in fig.axes] == [0.8, 0.1]
+    fig = helpers.plot_depth_comparison(depths, {"A": (dict.fromkeys(guess, ar), "C0")}, guess)
+    assert [ax.lines[-1].get_ydata()[0] for ax in fig.axes] == [0.7, 0.1, 0.2]
+    missing = ar.copy()
+    missing[1, 0] = np.nan  # one run without feasible samples
+    helpers.plot_depth_sweep(depths, missing, ar)
     single = helpers.plot_depth_sweep(depths, ar[:, 0], ar[:, 0])
     np.testing.assert_allclose(single.axes[0].lines[0].get_ydata(), ar[:, 0])
     helpers.plt.close("all")

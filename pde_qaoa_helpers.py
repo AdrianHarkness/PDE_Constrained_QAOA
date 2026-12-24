@@ -16,11 +16,16 @@ import copy
 import math
 import time
 import concurrent.futures
+from itertools import combinations
 
 import numpy as np
 import scipy.io
 from scipy.optimize import minimize as scipy_minimize
 import matplotlib.pyplot as plt
+from matplotlib.colors import to_rgb
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
+from matplotlib.ticker import MaxNLocator, MultipleLocator, PercentFormatter
 
 from qiskit import QuantumCircuit
 from qiskit.circuit import Parameter
@@ -224,6 +229,26 @@ def scale_cost(model):
     return scaled
 
 
+def training_values_in_cost_units(values, model):
+    """Values logged while training on scale_cost(model), as the cost of *model* itself.
+
+    QAOA reports them without the constant term and as complex numbers.
+    """
+    objective = model.objective
+    scale = cost_scale(objective.quadratic.to_array(), objective.linear.to_array())
+    return np.real(values) * scale + model.to_ising()[1]
+
+
+def guessing_cost(model, ones=None):
+    """Mean cost of *model* over all bitstrings, or over those with exactly *ones* ones."""
+    n = model.get_num_vars()
+    single = 1 / 2 if ones is None else ones / n
+    pair = 1 / 4 if ones is None else ones * (ones - 1) / (n * (n - 1))
+    Q, q = model.objective.quadratic.to_array(), model.objective.linear.to_array()
+    diagonal = np.trace(Q)
+    return float(model.objective.constant + single * (q.sum() + diagonal) + pair * (Q.sum() - diagonal))
+
+
 # ============================================================
 # QAOA Components
 # ============================================================
@@ -355,10 +380,13 @@ def setup_noiseless_backend():
     return backend, pm
 
 
-def setup_noisy_backend():
-    """Return (backend, pass_manager, noise_model) from FakeAlmadenV2."""
+def setup_noisy_backend(seed=None):
+    """Return (backend, pass_manager, noise_model) from FakeAlmadenV2.
+
+    *seed* fixes which physical qubits the circuit is placed on; it changes the noise.
+    """
     noisy_backend = AerSimulator.from_backend(FakeAlmadenV2())
-    pm = generate_preset_pass_manager(optimization_level=3, backend=noisy_backend)
+    pm = generate_preset_pass_manager(optimization_level=3, backend=noisy_backend, seed_transpiler=seed)
     noise_model = noisy_backend.options.noise_model
     return noisy_backend, pm, noise_model
 
@@ -366,6 +394,14 @@ def setup_noisy_backend():
 # ============================================================
 # Sample Processing & Analysis
 # ============================================================
+
+METRICS = {  # name in score_samples -> name in tables
+    "feasibility": "Feasible",
+    "ar": "Approx. ratio",
+    "normalized_ar": "Normalized ratio",
+    "p_optimal": "Chance of optimum",
+}
+
 
 def original_objective(u, Q, q, c):
     """f(u) = u'Qu + q'u + c for the original variables only, without any penalty."""
@@ -400,85 +436,93 @@ def best_feasible_sample(samples, s, n_vars=None):
     return min(filter_feasible(samples, s, n_vars), key=lambda samp: samp.fval, default=None)
 
 
-def compute_feasibility_prob(samples, s, n_vars=None):
-    """P(feasible) = sum of probabilities for feasible samples."""
-    feasible = filter_feasible(samples, s, n_vars)
-    return sum(samp.probability for samp in feasible)
+def feasible_choices(Q, q, c, s):
+    """All ways to switch on at most s sources, as rows of 0/1, and their objective values."""
+    n = len(q)
+    chosen = [on for size in range(s + 1) for on in combinations(range(n), size)]
+    choices = np.zeros((len(chosen), n))
+    for row, on in enumerate(chosen):
+        choices[row, list(on)] = 1
+    return choices, np.array([original_objective(u, Q, q, c) for u in choices])
 
 
-def compute_conditional_expected_ar(samples, optimal_value, s, n_vars=None):
-    """E[approximation ratio | feasible], renormalized by P(feasible).
+def _quality(f, probability, all_f):
+    """Metrics of feasible choices with values *f*, given f of every feasible choice."""
+    feasibility = float(np.sum(probability))
+    if feasibility == 0:
+        return {"feasibility": 0.0, "ar": np.nan, "normalized_ar": np.nan, "p_optimal": 0.0}
+    weight = probability / feasibility
+    best, worst = all_f.min(), all_f.max()
+    # If every feasible choice is equally good, all of them are optimal.
+    normalized = (worst - f) / (worst - best) if worst > best else np.ones(len(f))
+    return {
+        "feasibility": feasibility,
+        "ar": float(weight @ (best / f)),
+        "normalized_ar": float(weight @ normalized),
+        "p_optimal": float(probability[np.isclose(f, best, rtol=1e-9)].sum()),
+    }
 
-    Returns (expected_ar, feasibility_prob).
+
+def score_samples(samples, Q, q, c, s):
+    """Quality of samples that went through process_samples, with the METRICS as keys.
+
+    feasibility    chance that a sample has at most s sources on
+    ar             approximation ratio f_opt / f, mean over the feasible samples
+    normalized_ar  (f_worst - f) / (f_worst - f_opt), mean over the feasible samples:
+                   1 is the best feasible choice, 0 the worst
+    p_optimal      chance that a sample is the best feasible choice
+
+    Without any feasible sample the two ratios are undefined (nan).
     """
-    feasible = [
-        samp for samp in filter_feasible(samples, s, n_vars) if samp.fval > 0
-    ]
-    feas_prob = sum(samp.probability for samp in filter_feasible(samples, s, n_vars))
-    if feas_prob == 0:
-        return 0.0, 0.0
-    exp_ar = sum(
-        samp.probability * (optimal_value / samp.fval) for samp in feasible
-    ) / feas_prob
-    return exp_ar, feas_prob
+    feasible = filter_feasible(samples, s)
+    return _quality(np.array([samp.fval for samp in feasible]),
+                    np.array([samp.probability for samp in feasible]),
+                    feasible_choices(Q, q, c, s)[1])
 
 
-def check_feasibility_penalty(samples, n_original, s):
-    """Check feasibility for penalty QUBO samples (with binary-expansion slack).
+def guessing_baseline(Q, q, c, s):
+    """The METRICS that random guessing reaches.
 
-    Samples must NOT have been stripped yet (full x including slack bits).
+    feasibility is that of a random bitstring. The other metrics are those of a random
+    feasible choice, so they show what a method adds beyond respecting the source limit.
     """
-    log_s = int(np.ceil(np.log2(s + 1)))
-    total_count = len(samples)
-    infeasible = 0
+    _, f = feasible_choices(Q, q, c, s)
+    guess = _quality(f, np.full(len(f), 1 / len(f)), f)
+    guess["feasibility"] = len(f) / 2 ** len(q)
+    return guess
+
+
+def print_results(rows):
+    """Table of METRICS, one row per entry of *rows* (name -> metrics)."""
+    width = max(map(len, rows))
+    print(" " * width + "".join(f"  {METRICS[key]:>19}" for key in METRICS))
+    for name, metrics in rows.items():
+        cells = []
+        for key in METRICS:
+            value = metrics[key]
+            if np.isnan(value):
+                cells.append("no feasible samples")
+            else:
+                cells.append(f"{value:.3f}" if key in ("ar", "normalized_ar") else f"{100 * value:.2f}%")
+        print(f"{name:<{width}}" + "".join(f"  {cell:>19}" for cell in cells))
+
+
+def source_label(u):
+    """The sources that are on, counted from 0 like the variables: '0, 14'."""
+    return ", ".join(str(i) for i in np.flatnonzero(np.asarray(u) > 0.5)) or "none"
+
+
+def merge_choices(samples):
+    """Total probability of every choice of sources: {tuple of 0/1: (probability, f)}, likeliest first.
+
+    After process_samples several samples can hold the same sources, because they
+    differed only in their extra bits.
+    """
+    merged = {}
     for samp in samples:
-        x = samp.x
-        u = x[:n_original]
-        v = x[n_original : n_original + log_s]
-        weights = np.array([2**j for j in range(log_s)])
-        if np.sum(u) + np.dot(weights, v) != s:
-            infeasible += 1
-    ratio = (total_count - infeasible) / total_count
-    print(f"Total: {total_count}, Infeasible: {infeasible}, Feasibility: {ratio:.2f}")
-    return ratio
-
-
-def check_feasibility_hamming(samples, s, n_vars=None):
-    """Check feasibility using simple Hamming weight <= s on first n_vars bits."""
-    total = len(samples)
-    infeasible = sum(
-        1 for samp in samples
-        if sum(samp.x[:n_vars] if n_vars else samp.x) > s
-    )
-    ratio = (total - infeasible) / total
-    print(f"Total: {total}, Infeasible: {infeasible}, Feasibility: {ratio:.2f}")
-    return ratio
-
-
-def print_feasible_summary(samples, optimal_value, s, label=""):
-    """Print best and most-probable feasible sample statistics."""
-    feasible = [samp for samp in samples if sum(samp.x) <= s and samp.fval > 0]
-    header = f"===={label} (feasible only)===="
-    print(header)
-
-    if not feasible:
-        print("No feasible samples found.")
-        return
-
-    feasible.sort(key=lambda x: x.fval)
-    best = feasible[0]
-    fmt = [int(xi) for xi in best.x]
-    print(f"Best sample: {fmt} with probability {best.probability}")
-    print(f"Best value: {best.fval}")
-    print(f"Best approx ratio: {optimal_value / best.fval}")
-    print()
-
-    feasible.sort(key=lambda x: x.probability, reverse=True)
-    mp = feasible[0]
-    fmt_mp = [int(xi) for xi in mp.x]
-    print(f"Most probable feasible sample: {fmt_mp} with probability {mp.probability}")
-    print(f"Most probable feasible value: {mp.fval}")
-    print(f"Most probable feasible approx ratio: {optimal_value / mp.fval}")
+        key = tuple(int(v) for v in samp.x)
+        merged[key] = (merged.get(key, (0.0,))[0] + samp.probability, samp.fval)
+    return dict(sorted(merged.items(), key=lambda item: (-item[1][0], item[1][1])))
 
 
 # ============================================================
@@ -489,18 +533,17 @@ def plot_pde_inputs(Phi, M, Kinv, yhat_vec):
     """2x2 heatmap overview of PDE input matrices."""
     fig, axes = plt.subplots(2, 2, figsize=(12, 10))
     for ax, mat, title in [
-        (axes[0, 0], Phi, "Phi"),
-        (axes[0, 1], M, "M"),
-        (axes[1, 0], Kinv, "Kinv"),
+        (axes[0, 0], Phi, "Phi: sources (one per column)"),
+        (axes[0, 1], M, "M: mass matrix"),
+        (axes[1, 0], Kinv, "Kinv: inverse stiffness matrix"),
     ]:
         im = ax.imshow(mat, aspect="auto", cmap="viridis")
         ax.set_title(title)
         fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
 
-    im = axes[1, 1].imshow(yhat_vec.reshape(1, -1), aspect="auto", cmap="viridis")
-    axes[1, 1].set_title("yhat_vec")
-    axes[1, 1].set_yticks([])
-    axes[1, 1].set_xlabel("Index")
+    side = math.isqrt(len(yhat_vec))
+    im = axes[1, 1].imshow(yhat_vec.reshape(side, side), origin="lower", cmap="viridis")
+    axes[1, 1].set_title("yhat_vec: target state, drawn on the grid")
     fig.colorbar(im, ax=axes[1, 1], fraction=0.046, pad=0.04)
 
     fig.suptitle("QUBO Inputs Overview", fontsize=14)
@@ -508,125 +551,298 @@ def plot_pde_inputs(Phi, M, Kinv, yhat_vec):
     return fig
 
 
-def plot_qubo_coefficients(Q, q, c):
-    """Heatmaps of Q and q with constant c in the title."""
-    fig, axes = plt.subplots(2, 1, figsize=(10, 8))
-    im_Q = axes[0].imshow(Q, aspect="auto", cmap="plasma")
-    axes[0].set_title(f"Q matrix (shape {Q.shape})")
-    fig.colorbar(im_Q, ax=axes[0], fraction=0.046, pad=0.04)
+COLORS = {"penalty": "#257de0", "naive": "#4a3aa7", "xy": "#f47230"}  # as in results/progress.png
+INK, MUTED, GRID = "#191919", "#666666", "#e7e7e7"
 
-    im_q = axes[1].imshow(q.reshape(1, -1), aspect="auto", cmap="plasma")
-    axes[1].set_title(f"q vector (shape {q.shape})")
-    axes[1].set_yticks([])
-    axes[1].set_xlabel("Index")
-    fig.colorbar(im_q, ax=axes[1], fraction=0.046, pad=0.04)
 
-    fig.suptitle(f"QUBO Coefficients Overview (c = {float(c):.3g})", fontsize=14)
-    fig.tight_layout(rect=[0, 0, 1, 0.95])
+def _faint(color):
+    """Very light tint of *color*, for infeasible samples (opaque, so gridlines do not shine through)."""
+    return tuple(1 - 0.22 * (1 - v) for v in to_rgb(color))
+
+
+def _style(ax, grid="y"):
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.grid(axis=grid, color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+
+
+def _percent(ax_axis):
+    ax_axis.set_major_formatter(PercentFormatter(1, decimals=None))
+
+
+def _finish(fig, save_path):
+    if save_path:
+        fig.savefig(save_path, bbox_inches="tight")
+    plt.show()
     return fig
 
 
-def plot_convergence(noiseless_conv, noisy_conv, title="QAOA Convergence", save_path=None):
-    """Overlay noiseless vs noisy convergence traces."""
-    fig, ax = plt.subplots(figsize=(8, 4), dpi=150)
-    ax.plot(noiseless_conv["evals"], noiseless_conv["values"], label="Noiseless", linewidth=0.8)
-    ax.plot(noisy_conv["evals"], noisy_conv["values"], label="Noisy", alpha=0.7, linewidth=0.8)
-    ax.set_xlabel("Function Evaluations")
-    ax.set_ylabel("Objective Value")
-    ax.set_title(title)
-    ax.legend()
-    plt.tight_layout()
-    if save_path:
-        plt.savefig(save_path, bbox_inches="tight")
-    plt.show()
+def plot_choices(Phi, yhat_vec, Q, q, c, s, title="", save_path=None):
+    """Where the sources sit, and the approximation ratio of every choice of one or two of them.
 
-    print(f"Noiseless: {len(noiseless_conv['evals'])} evals, "
-          f"final = {noiseless_conv['values'][-1]:.4f}")
-    print(f"Noisy:     {len(noisy_conv['evals'])} evals, "
-          f"final = {noisy_conv['values'][-1]:.4f}")
-
-
-def plot_approx_ratio_and_hamming(
-    samples, noisy_samples, optimal_value, s, save_path=None
-):
-    """Side-by-side weighted histograms of approximation ratio and Hamming weight.
-
-    Only feasible samples (Hamming weight <= s) are included;
-    probabilities are renormalized to condition on feasibility.
+    For s = 2 the right panel shows every feasible choice except "all off".
     """
-    feasible = filter_feasible(samples, s)
-    noisy_feasible = filter_feasible(noisy_samples, s)
+    n = len(q)
+    f = feasible_choices(Q, q, c, s)[1]
+    single = np.diag(Q) + q + float(c)
+    pair = single[:, None] + single[None, :] - float(c) + Q + Q.T
+    ratio = f.min() / np.where(np.eye(n, dtype=bool), single, pair)
+    order = np.argsort(single)  # best source first
+    visible = np.tri(n, dtype=bool) if s >= 2 else np.eye(n, dtype=bool)
+    shown = np.where(visible, ratio[np.ix_(order, order)], np.nan)
 
-    fp = sum(samp.probability for samp in feasible)
-    nfp = sum(samp.probability for samp in noisy_feasible)
+    fig, (ax, grid) = plt.subplots(1, 2, figsize=(13, 5.9), dpi=150, layout="constrained")
 
-    print(f"Feasibility prob (noiseless): {fp:.4f}, (noisy): {nfp:.4f}")
+    side = math.isqrt(len(yhat_vec))
+    ax.imshow(yhat_vec.reshape(side, side), origin="lower", extent=(0, 1, 0, 1),
+              interpolation="bilinear", cmap="Greys", vmin=0, vmax=1.6 * yhat_vec.max())
+    places = {}  # sources can share a grid point
+    for i, peak in enumerate(Phi.argmax(axis=0)):
+        places.setdefault((peak % side / (side - 1), peak // side / (side - 1)), []).append(i)
+    for (x, y), here in places.items():
+        ax.plot(x, y, "o", color=INK, markersize=5)
+        ax.annotate(", ".join(map(str, here)), (x, y), textcoords="offset points",
+                    xytext=(0, 5), ha="center", fontsize=9)
+    ax.set(xticks=[0, 1], yticks=[0, 1])
+    ax.set_title("Where the sources sit (dots: centers, grey: target state)", fontsize=10, loc="left")
 
-    probs = [samp.probability / fp for samp in feasible] if fp > 0 else []
-    nprobs = [samp.probability / nfp for samp in noisy_feasible] if nfp > 0 else []
-
-    ar = [optimal_value / samp.fval for samp in feasible]
-    nar = [optimal_value / samp.fval for samp in noisy_feasible]
-
-    hw = [sum(samp.x) for samp in feasible]
-    nhw = [sum(samp.x) for samp in noisy_feasible]
-
-    ratio_bins = np.linspace(0.0, 1.0, 21)
-    max_h = max(max(hw, default=0), max(nhw, default=0), s)
-    hamming_bins = np.arange(-0.5, max_h + 1.5, 1.0)
-
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 4), dpi=300)
-
-    ax1.hist(ar, bins=ratio_bins, weights=probs, alpha=0.7, edgecolor="black", label="Noiseless")
-    ax1.hist(nar, bins=ratio_bins, weights=nprobs, alpha=0.7, edgecolor="black", label="Noisy")
-    ax1.set_xlabel("Approximation Ratio", fontsize=10)
-    ax1.set_ylabel("Probability", fontsize=10)
-    ax1.set_xlim(0, 1.0)
-    ax1.set_xticks(np.linspace(0, 1, 6))
-    ax1.legend(loc="upper left", fontsize=9)
-
-    ax2.hist(hw, bins=hamming_bins, weights=probs, alpha=0.7, edgecolor="black", label="Noiseless")
-    ax2.hist(nhw, bins=hamming_bins, weights=nprobs, alpha=0.7, edgecolor="black", label="Noisy")
-    ax2.vlines(s, ymin=0, ymax=ax2.get_ylim()[1], linestyles="dashed",
-               linewidth=1, color="black", label=r"$s$")
-    ax2.set_xlabel("Hamming Weight", fontsize=10)
-    ax2.set_xlim(-0.5, max_h + 0.5)
-    ax2.xaxis.set_major_locator(plt.MaxNLocator(integer=True))
-    ax2.legend(loc="upper right", fontsize=9)
-
-    plt.tight_layout()
-    if save_path:
-        plt.savefig(save_path, bbox_inches="tight")
-    plt.show()
-    return fig
+    image = grid.imshow(shown, cmap="viridis")
+    fig.colorbar(image, ax=grid, shrink=0.8, label=r"Approximation ratio $f_\mathrm{opt}\,/\,f$")
+    note = f"{np.sum(f.min() / f > 0.95)} of {len(f)} feasible choices\nare within 5% of the optimum"
+    best = np.argwhere(np.isclose(shown, 1, rtol=1e-9))
+    if len(best):
+        grid.plot(best[:, 1], best[:, 0], "*", color="white", markeredgecolor=INK, markersize=15)
+        note = "Star: optimum\n" + note
+    grid.text(0.98, 0.97, note, transform=grid.transAxes, ha="right", va="top", fontsize=10, color=INK, linespacing=1.5)
+    grid.set(xticks=range(n), yticks=range(n), xticklabels=order, yticklabels=order,
+             xlabel="One source (strongest on its own first)", ylabel="Other source")
+    grid.spines[:].set_visible(False)
+    grid.set_title("How good each choice is (diagonal: that source alone)", fontsize=10, loc="left")
+    fig.suptitle(title, x=0.01, ha="left", fontsize=13, fontweight="bold")
+    return _finish(fig, save_path)
 
 
-def plot_depth_sweep(depths, ar, feas, title="", save_path=None):
+def plot_convergence(convergence, levels, color, title="", ylabel="Mean cost of the samples", save_path=None):
+    """Training cost per evaluation.
+
+    convergence  name -> cost values, in the units of the levels
+    levels       name -> cost to mark with a dashed line, such as random guessing
+    """
+    fig, ax = plt.subplots(figsize=(8, 4), dpi=150)
+    for (name, values), style in zip(convergence.items(), ("-", ":")):
+        ax.plot(np.arange(1, len(values) + 1), values, style, color=color, linewidth=2, label=name)
+    for name, level in levels.items():
+        lowest = level == min(levels.values())  # its label goes below the line, away from the curves
+        ax.axhline(level, color=MUTED, linestyle="--", linewidth=1)
+        ax.annotate(f"{name}: {level:.2f}", (1, level), xycoords=("axes fraction", "data"),
+                    xytext=(0, -3 if lowest else 3), textcoords="offset points", ha="right",
+                    va="top" if lowest else "bottom", fontsize=9, color=MUTED)
+    ax.margins(y=0.12)
+    ax.set_xlabel("Evaluation of the circuit during training")
+    ax.set_ylabel(ylabel)
+    ax.set_title(title, loc="left", fontweight="bold")
+    ax.legend(frameon=False, loc="lower right", bbox_to_anchor=(1.01, 0.98), ncols=2)
+    _style(ax)
+    fig.tight_layout()
+    return _finish(fig, save_path)
+
+
+def plot_approx_ratio_and_hamming(samples, noisy_samples, Q, q, c, s, color, title="", save_path=None):
+    """Histograms of f_opt / f and of the number of sources on, noiseless above noisy.
+
+    Bars are shares of all samples: solid for feasible samples, faint for infeasible ones.
+    An infeasible sample can score above 1, because it uses more sources than allowed.
+    """
+    guess, best = guessing_baseline(Q, q, c, s), feasible_choices(Q, q, c, s)[1].min()
+    runs = []
+    for name, group in (("Noiseless", samples), ("Noisy", noisy_samples)):
+        size = np.array([sum(samp.x) for samp in group])
+        runs.append((name, np.array([best / samp.fval for samp in group]), size, size <= s,
+                     np.array([samp.probability for samp in group]), score_samples(group, Q, q, c, s)))
+
+    top = max(1.0, *(ratio.max() for _, ratio, *_ in runs))
+    # Shifted by a hair so that the optimum, at exactly 1, falls in the bar that ends at 1.
+    ratio_bins = np.arange(0, np.ceil(top / 0.05 - 1e-6) + 1) * 0.05 + 1e-9
+    size_bins = np.arange(-0.5, len(q) + 1)
+    colors = [color, _faint(color)]
+
+    def histogram(ax, values, feasible, weights, bins):
+        heights = [np.histogram(values[m], bins, weights=weights[m])[0] for m in (feasible, ~feasible)]
+        gap = 0.1 * (bins[1] - bins[0])
+        ax.bar(bins[:-1] + gap / 2, heights[0], bins[1] - bins[0] - gap, align="edge", color=colors[0])
+        ax.bar(bins[:-1] + gap / 2, heights[1], bins[1] - bins[0] - gap, align="edge",
+               bottom=heights[0], color=colors[1])
+        ax.set_ylim(0, 1.18 * sum(heights).max())
+
+    fig = plt.figure(figsize=(11, 7.4), dpi=200)
+    grid = fig.add_gridspec(2, 2, left=0.07, right=0.985, top=0.86, bottom=0.115, hspace=0.42, wspace=0.13)
+    axes = np.array([[fig.add_subplot(grid[row, col]) for col in range(2)] for row in range(2)])
+    for (ax1, ax2), (name, ratio, size, feasible, weights, metrics) in zip(axes, runs):
+        share = metrics["feasibility"]
+        histogram(ax1, ratio, feasible, weights, ratio_bins)
+        histogram(ax2, size, feasible, weights, size_bins)
+
+        ax1.axvline(1, color=INK, linewidth=1)
+        ax1.set_xlim(0, ratio_bins[-1])
+        ax1.xaxis.set_major_locator(MultipleLocator(0.5))
+        ax2.axvline(s + 0.5, color=INK, linewidth=1)
+        ax2.set_xlim(-0.6, len(q) + 0.6)
+        ax2.set_xticks(range(0, len(q) + 1, 2))
+        zoomed = 0 < share < 0.1  # too few feasible samples to see their bars
+        for ax, x, label, left in ((ax1, 1, "optimum", zoomed), (ax2, s + 0.5, f"limit: {s} sources", False)):
+            ax.annotate(label, (x, 1), xycoords=("data", "axes fraction"), xytext=(-4 if left else 4, -2),
+                        textcoords="offset points", ha="right" if left else "left", va="top",
+                        fontsize=9, color=INK)
+            _percent(ax.yaxis)
+            _style(ax)
+        ax1.set_ylabel("Share of all samples")
+
+        if share > 0:
+            quality = (f"their mean approximation ratio is {metrics['ar']:.3f} "
+                       f"(random feasible choice: {guess['ar']:.3f})")
+        else:
+            quality = "no ratio to report"
+        ax1.annotate(name, (0, 1), xycoords="axes fraction", xytext=(0, 24),
+                     textcoords="offset points", fontsize=12, fontweight="bold", color=INK)
+        ax1.annotate(f"{100 * share:.1f}% of samples are feasible; {quality}", (0, 1),
+                     xycoords="axes fraction", xytext=(0, 9), textcoords="offset points",
+                     fontsize=10, color=INK)
+
+        if zoomed:
+            ax1.set_ylim(0, 1.9 * ax1.get_ylim()[1])
+            zoom = ax1.inset_axes([0.58, 0.6, 0.4, 0.31])
+            histogram(zoom, ratio[feasible], np.ones(feasible.sum(), bool), weights[feasible], ratio_bins)
+            zoom.set_xlim(0.4 if ratio[feasible].min() > 0.4 else 0, 1.02)
+            zoom.set_title("Zoom: feasible samples only", fontsize=9, loc="left")
+            zoom.tick_params(labelsize=8)
+            zoom.yaxis.set_major_locator(MaxNLocator(3))
+            _percent(zoom.yaxis)
+            _style(zoom)
+
+    axes[1, 0].set_xlabel(r"Approximation ratio $f_{\mathrm{opt}}\,/\,f$")
+    axes[1, 1].set_xlabel("Number of sources switched on (Hamming weight)")
+    fig.text(0.07, 0.965, title, fontsize=14, fontweight="bold", color=INK)
+    fig.legend(handles=[Patch(color=colors[0], label=f"Feasible (at most {s} sources)"),
+                        Patch(color=colors[1], label=f"Infeasible (more than {s} sources)")],
+               loc="upper right", bbox_to_anchor=(0.99, 1), ncols=2, frameon=False)
+    fig.text(0.07, 0.015, "Infeasible samples can score above 1: they beat the optimum only by breaking the source limit.",
+             fontsize=9, color=MUTED)
+    return _finish(fig, save_path)
+
+
+def plot_top_choices(samples, noisy_samples, Q, q, c, s, color, title="", top=10, save_path=None):
+    """The choices of sources that were sampled most often, noiseless next to noisy."""
+    choices, f = feasible_choices(Q, q, c, s)
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.6), dpi=150)
+    for ax, name, group in zip(axes, ("Noiseless", "Noisy"), (samples, noisy_samples)):
+        ranked = list(merge_choices(group).items())[:top]
+        for row, (u, (probability, value)) in enumerate(ranked):
+            feasible = sum(u) <= s
+            ax.barh(row, probability, 0.7, color=color if feasible else _faint(color))
+            if not feasible:
+                note = "infeasible"
+            elif np.isclose(value, f.min(), rtol=1e-9):
+                note = "optimum"
+            else:
+                note = f"ratio {f.min() / value:.2f}"
+            ax.annotate(note, (probability, row), xytext=(4, 0), textcoords="offset points",
+                        va="center", fontsize=9, color=INK if note == "optimum" else MUTED,
+                        fontweight="bold" if note == "optimum" else None)
+        ax.axvline(1 / len(f), color=MUTED, linestyle="--", linewidth=1)
+        ax.set_yticks(range(len(ranked)), [source_label(u) for u, _ in ranked])
+        ax.invert_yaxis()
+        ax.margins(x=0.25)
+        ax.set_xlim(left=0)
+        ax.set_title(name, loc="left", fontsize=11)
+        ax.set_xlabel("Share of all samples")
+        _percent(ax.xaxis)
+        _style(ax, grid="x")
+    axes[0].set_ylabel("Sources switched on")
+    fig.legend(handles=[Patch(color=color, label="Feasible"),
+                        Patch(color=_faint(color), label="Infeasible"),
+                        Line2D([], [], color=MUTED, linestyle="--", linewidth=1,
+                               label=f"Share of each choice when guessing among the {len(f)} feasible ones")],
+               loc="lower center", ncols=3, frameon=False)
+    fig.suptitle(title, x=0.01, ha="left", fontsize=13, fontweight="bold")
+    fig.tight_layout(rect=[0, 0.07, 1, 1])
+    return _finish(fig, save_path)
+
+
+def plot_solutions(Phi, M, Kinv, yhat_vec, solutions, Q, q, c, title="", save_path=None):
+    """Sources, state and miss on the grid for each of *solutions* (name -> 0/1 per source, or None).
+
+    Solutions with the same sources share one row. None (nothing found) is left out.
+    """
+    rows = {}
+    for name, u in solutions.items():
+        if u is not None:
+            rows.setdefault(tuple(int(v) for v in u), []).append(name)
+    side = math.isqrt(len(yhat_vec))
+    grids = [[part.reshape(side, side) for part in (Phi @ u, Kinv @ M @ Phi @ u, Kinv @ M @ Phi @ u - yhat_vec)]
+             for u in map(np.array, rows)]
+    source_max = max(grid[0].max() for grid in grids)
+    miss_max = max(np.abs(grid[2]).max() for grid in grids)
+    state_max = max(yhat_vec.max(), *(grid[1].max() for grid in grids))
+    looks = [dict(cmap="Greys", vmin=0, vmax=source_max), dict(cmap="viridis", vmin=0, vmax=state_max),
+             dict(cmap="RdBu_r", vmin=-miss_max, vmax=miss_max)]
+
+    fig, axes = plt.subplots(len(rows), 4, figsize=(13, 0.9 + 3.2 * len(rows)), dpi=150,
+                             squeeze=False, layout="constrained")
+    for line, (u, names), grid in zip(axes, rows.items(), grids):
+        value = original_objective(np.array(u, dtype=float), Q, q, c)
+        panels = [grid[0], grid[1], yhat_vec.reshape(side, side), grid[2]]
+        for ax, panel, look in zip(line, panels, (looks[0], looks[1], looks[1], looks[2])):
+            image = ax.imshow(panel, origin="lower", extent=(0, 1, 0, 1), interpolation="bilinear", **look)
+            fig.colorbar(image, ax=ax, shrink=0.8)
+            ax.set_xticks([0, 1])
+            ax.set_yticks([0, 1])
+        line[0].set_ylabel("\n= ".join(names), fontsize=11, fontweight="bold")
+        line[0].set_title(f"{'Sources ' + source_label(u) if any(u) else 'No sources'} (f = {value:.4f})", fontsize=10)
+        line[1].set_title("State they produce", fontsize=10)
+        line[2].set_title("Target state", fontsize=10)
+        line[3].set_title("State minus target", fontsize=10)
+    fig.suptitle(title, x=0.01, ha="left", fontsize=13, fontweight="bold")
+    return _finish(fig, save_path)
+
+
+def _spread(values, depths):
+    """Median, lowest and highest value per depth. nan (no feasible samples) stays nan."""
+    values = np.asarray(values, dtype=float).reshape(len(depths), -1)
+    return np.median(values, axis=1), values.min(axis=1), values.max(axis=1), values.shape[1]
+
+
+def plot_depth_sweep(depths, ar, feas, title="", save_path=None, guess=None):
     """Dual-panel plot of E[AR] and feasibility probability vs QAOA depth.
 
     *ar* and *feas* have one row per depth and one column per seed, as run_depth_sweep
     returns them: the line and labels are the median, the band is the min-max range.
-    One value per depth also works.
+    One value per depth also works. *guess* (from guessing_baseline) adds dashed lines.
     """
     fig, axes = plt.subplots(1, 2, figsize=(12, 5), dpi=150)
     if title:
         fig.suptitle(title, fontsize=14, fontweight="bold")
 
-    for ax, values, name, ylabel, marker, color in (
-        (axes[0], ar, "Approximation Ratio", "Expected Approximation Ratio", "o-", "tab:blue"),
-        (axes[1], feas, "Feasibility Probability", "Feasibility Probability", "s-", "tab:red"),
+    for ax, values, key, name, ylabel, marker, color in (
+        (axes[0], ar, "ar", "Approximation Ratio", "Expected Approximation Ratio", "o-", "tab:blue"),
+        (axes[1], feas, "feasibility", "Feasibility Probability", "Feasibility Probability", "s-", "tab:red"),
     ):
-        values = np.asarray(values, dtype=float).reshape(len(depths), -1)
-        n_seeds = values.shape[1]
-        median, low, high = np.median(values, axis=1), values.min(axis=1), values.max(axis=1)
+        median, low, high, n_seeds = _spread(values, depths)
 
         ax.fill_between(depths, low, high, color=color, alpha=0.2, linewidth=0)
         ax.plot(depths, median, marker, color=color, linewidth=2, markersize=8)
         half_width = 0.05 * np.ptp(depths)  # of a label: it must clear the band on both sides too
         for p, v in zip(depths, median):
-            top = np.interp([p - half_width, p, p + half_width], depths, high).max()
-            ax.annotate(f"{v:.3f}", (p, top), textcoords="offset points",
-                        xytext=(0, 10), ha="center", fontsize=9)
+            if np.isnan(v):
+                continue
+            below = guess is not None and v < guess[key]  # keep the label off the guessing line
+            around = [p - half_width, p, p + half_width]
+            edge = np.interp(around, depths, low).min() if below else np.interp(around, depths, high).max()
+            ax.annotate(f"{v:.3f}", (p, edge), textcoords="offset points",
+                        xytext=(0, -18 if below else 10), ha="center", fontsize=9)
+        if guess is not None:
+            ax.axhline(guess[key], color=MUTED, linestyle="--", linewidth=1.2,
+                       label=f"Random guessing ({guess[key]:.3f})")
+            ax.legend(loc="lower right" if guess[key] > 0.2 else "center right", fontsize=9)
         ax.set_xlabel("QAOA Depth (P)", fontsize=12)
         ax.set_ylabel(ylabel, fontsize=12)
         spread = f"\nmedian and range of {n_seeds} seeds" if n_seeds > 1 else ""
@@ -636,10 +852,45 @@ def plot_depth_sweep(depths, ar, feas, title="", save_path=None):
         ax.grid(True, alpha=0.3)
 
     plt.tight_layout()
-    if save_path:
-        plt.savefig(save_path, bbox_inches="tight")
-    plt.show()
-    return fig
+    return _finish(fig, save_path)
+
+
+def plot_depth_comparison(depths, sweeps, guess, title="", save_path=None):
+    """All models in one figure: normalized ratio, feasibility and chance of the optimum vs depth.
+
+    sweeps  name -> (result of run_depth_sweep, color)
+    guess   from guessing_baseline
+    """
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4.8), dpi=150)
+    n_seeds = 1
+    for ax, key, name, note in zip(
+        axes, ("normalized_ar", "feasibility", "p_optimal"),
+        ("Normalized approximation ratio", "Feasibility", "Chance of the optimum"),
+        ("feasible samples: 1 = best choice, 0 = worst", "samples within the source limit", "per sample"),
+    ):
+        for (label, (result, color)), marker in zip(sweeps.items(), "osD^v"):
+            median, low, high, n_seeds = _spread(result[key], depths)
+            ax.fill_between(depths, low, high, color=color, alpha=0.18, linewidth=0)
+            ax.plot(depths, median, marker + "-", color=color, linewidth=2, markersize=7,
+                    markeredgecolor="white", label=label)
+        ax.axhline(guess[key], color=MUTED, linestyle="--", linewidth=1.2, label="Random guessing")
+        ax.set_title(f"{name}\n", loc="left", fontsize=12, fontweight="bold")
+        ax.annotate(note, (0, 1), xycoords="axes fraction", xytext=(0, 7),
+                    textcoords="offset points", fontsize=9, color=MUTED)
+        ax.set_xlabel("QAOA depth")
+        ax.set_xticks(depths)
+        _style(ax)
+        if key == "p_optimal":
+            ax.set_ylim(bottom=0)
+        else:
+            ax.set_ylim(0, 1.05)
+        if key != "normalized_ar":
+            _percent(ax.yaxis)
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="lower center", ncols=len(sweeps) + 1, frameon=False)
+    fig.suptitle(f"{title} (median and range of {n_seeds} seeds)" if n_seeds > 1 else title,
+                 x=0.01, ha="left", fontsize=14, fontweight="bold")
+    fig.tight_layout(rect=[0, 0.06, 1, 1])
+    return _finish(fig, save_path)
 
 
 # ============================================================
@@ -662,18 +913,17 @@ class ReseedingSampler(SamplerV2):
         return super(ReseedingSampler, call).run(pubs, shots=shots)
 
 
-def run_depth_sweep(model, depths, optimal_value, Q, q, c, s,
+def run_depth_sweep(model, depths, Q, q, c, s,
                     model_name="", initial_state=None, mixer=None, seeds=range(5)):
-    """Run noiseless QAOA at each depth and seed, computing conditional E[AR] and P(feasible).
+    """Run noiseless QAOA at each depth and seed and score the samples.
 
     Training minimizes *model* with its cost scaled by scale_cost; samples are scored
     with the original objective (Q, q, c). The seed sets the starting angles and the shots:
     the same arguments give the same results.
 
-    Returns (expected_ars, feas_probs), each of shape (len(depths), len(seeds)).
+    Returns the metrics of score_samples, each of shape (len(depths), len(seeds)).
     """
-    expected_ars = np.zeros((len(depths), len(seeds)))
-    feas_probs = np.zeros((len(depths), len(seeds)))
+    results = {key: np.zeros((len(depths), len(seeds))) for key in METRICS}
     scaled_model = scale_cost(model)
 
     for i, p in enumerate(depths):
@@ -700,15 +950,15 @@ def run_depth_sweep(model, depths, optimal_value, Q, q, c, s,
             qaoa_opt = MinimumEigenOptimizer(qaoa)
             result = qaoa_opt.solve(scaled_model)
             samples = process_samples(result.samples, Q, q, c)
-            expected_ars[i, j], feas_probs[i, j] = compute_conditional_expected_ar(
-                samples, optimal_value, s)
+            for key, value in score_samples(samples, Q, q, c, s).items():
+                results[key][i, j] = value
 
         elapsed = time.time() - t0
         ar, feas = (f"{np.median(v):.4f} ({v.min():.4f}-{v.max():.4f})"
-                    for v in (expected_ars[i], feas_probs[i]))
+                    for v in (results["ar"][i], results["feasibility"][i]))
         print(f"  [{model_name}] P={p}: E[AR]={ar}, Feas={feas} ({elapsed:.1f}s)")
 
-    return expected_ars, feas_probs
+    return results
 
 
 def estimate_resources(model, depths, model_name, initial_state=None, mixer=None):
