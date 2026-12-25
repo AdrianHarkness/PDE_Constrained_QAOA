@@ -76,7 +76,7 @@ def ising_rms(problem):
     return np.sqrt(sum(np.mean(coeffs[keep & (size == k)] ** 2) for k in (1, 2)))
 
 
-@pytest.mark.parametrize("instance, penalty, xy", [("QUBO_4", 2.0588, 0.0379), ("QUBO_3", 0.1567, 0.0753)])
+@pytest.mark.parametrize("instance, penalty, xy", [("QUBO_4", 2.0164, 0.0379), ("QUBO_3", 0.0751, 0.0753)])
 def test_cost_scale_is_the_typical_ising_coefficient(instance, penalty, xy):
     Phi, M, Kinv, yd = helpers.load_pde_data(str(benchmark.ROOT / "ifiss3.6" / f"{instance}_corrected.mat"))
     Q, q, c = helpers.generate_pde_qubo(M, Kinv, Phi, yd)

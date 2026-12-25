@@ -115,22 +115,23 @@ def pad_zeros(Q, q, n_extra):
 
 
 def compute_lambda(Q, q, c, s):
-    """Compute tight penalty parameter via continuous relaxation gap."""
-    n = q.shape[0]
+    """Tight penalty weight ub - lb.
 
-    def objective(u):
-        return u @ Q @ u + q @ u + c
-
-    result = scipy_minimize(objective, np.zeros(n), bounds=[(0, 1)] * n, method="SLSQP")
+    lb is the minimum of the cost over the box [0, 1]^n. ub is its value after rounding the
+    minimizer: the s largest entries become 1 and the rest 0. Entries that are 0 stay 0, also
+    if fewer than s are left. Of equal entries, the first ones count as larger.
+    """
+    result = scipy_minimize(lambda u: u @ Q @ u + q @ u + c, np.zeros(len(q)),
+                            jac=lambda u: (Q + Q.T) @ u + q, bounds=[(0, 1)] * len(q),
+                            method="SLSQP", options={"ftol": 1e-14, "maxiter": 1000})
     if not result.success:
-        raise RuntimeError("Relaxed problem did not converge")
-    lb = result.fun
+        raise RuntimeError(f"Relaxed problem did not converge: {result.message}")
+    relaxed = result.x.round(6)  # solver noise must not decide between equal entries
 
-    top_s = np.argsort(-result.x)[:s]
-    u_feas = np.zeros(n)
-    u_feas[top_s] = 1
-    ub = u_feas @ Q @ u_feas + q @ u_feas + c
-    return ub - lb
+    largest = np.argsort(-relaxed, kind="stable")[:s]
+    rounded = np.zeros(len(q))
+    rounded[largest[relaxed[largest] > 0]] = 1
+    return rounded @ Q @ rounded + q @ rounded + c - result.fun
 
 
 def build_penalty_matrices(Q, q, c, s, lam):

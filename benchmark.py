@@ -517,6 +517,7 @@ def plot_dashboard(rows, instance, depth, path):
             heights = np.r_[level[run[0]], level[run], level[run[-1]]]
             ax.fill_between(edges, heights, color=SHADE, linewidth=0, zorder=0)
             ax.plot(edges, heights, color=MUTED, linewidth=1.3, linestyle=dashes, zorder=1)
+        ends = []
         for method, shift in zip(METHODS, (-0.04, 0.04)):
             data = np.array([values(rows, stage, instance, method, depth, metric) for stage in stages])
             lo, mid_, hi = np.percentile(data, [25, 50, 75], axis=1)
@@ -525,13 +526,16 @@ def plot_dashboard(rows, instance, depth, path):
                 ax.errorbar(x[run] + shift, mid_[run], yerr=[(mid_ - lo)[run], (hi - mid_)[run]], color=COLORS[method],
                             marker=MARKERS[method], markersize=9, markeredgecolor="white", linewidth=2.2,
                             elinewidth=1.3, alpha=1 if now else 0.4, zorder=3)
-            ax.annotate(as_percent(mid_[-1]) if percent else f"{mid_[-1]:.2f}",
-                        (x[-1] + shift, mid_[-1]), xytext=(10, 0), textcoords="offset points", va="center",
-                        fontsize=12, fontweight="bold", path_effects=halo, zorder=5)
+            ends.append(mid_[-1])
         for run in runs[1:]:
             ax.axvline(run[0] - 0.5, color=BASE, linewidth=1)
         ceiling = 1.08 if metric != "p_optimal" else 1.1 * ax.get_ylim()[1]
         ax.set_ylim(0 if metric == "p_optimal" else -0.02, ceiling)
+        apart = max(0, 0.055 - abs(ends[0] - ends[1]) / np.ptp(ax.get_ylim())) / 2  # keep the two labels from touching
+        for end in ends:
+            move = apart * np.ptp(ax.get_ylim()) * (1 if end == max(ends) else -1)
+            ax.annotate(as_percent(end) if percent else f"{end:.2f}", (x[-1] + 0.04, end + move), xytext=(10, 0),
+                        textcoords="offset points", va="center", fontsize=12, fontweight="bold", path_effects=halo, zorder=5)
         if len(runs) > 1:
             ax.text(0.012, 0.63, "wrong problem", transform=ax.transAxes, rotation=90, fontsize=9, color=MUTED, va="center")
         ax.set_xticks(x, [s.replace(" ", "\n", 1) for s in stages] if len(stages) <= 4 else ["start", *map(number, stages[1:])])

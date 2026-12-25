@@ -29,9 +29,9 @@ For the main problem, QUBO_4, at depth 3 (medians of 10 seeds, exact simulation 
 
 | | Penalty | XY mixer | Random feasible choice |
 |---|---|---|---|
-| Feasible samples | 87% | 100% | 100% |
-| Normalized approximation ratio | 0.76 | 0.94 | 0.805 |
-| Chance of the optimum, per sample | 0.58% | 4.7% | 0.73% |
+| Feasible samples | 81% | 100% | 100% |
+| Normalized approximation ratio | 0.77 | 0.94 | 0.805 |
+| Chance of the optimum, per sample | 0.56% | 4.7% | 0.73% |
 
 The normalized ratio averages the quality of the feasible samples: 1 is the best feasible choice, 0 the worst.
 
@@ -55,7 +55,7 @@ Start with either of the first two. All four use QUBO_4.
 | [PDE_Depth_Sweep.ipynb](PDE_Depth_Sweep.ipynb) | Do deeper circuits help, and what do they cost? Also tests a much larger penalty. | [depth_comparison.png](depth_comparison.png), [tight_penalty_depth_sweep.png](tight_penalty_depth_sweep.png), [naive_penalty_depth_sweep.png](naive_penalty_depth_sweep.png), [xy_mixer_depth_sweep.png](xy_mixer_depth_sweep.png), [resource_estimation.png](resource_estimation.png) | about 12 min |
 | [PDE_Landscape.ipynb](PDE_Landscape.ipynb) | At depth 1, how do the cost and the chance of the optimum depend on the two angles? | [qaoa_p1_landscapes.png](qaoa_p1_landscapes.png) | about 15 s |
 
-The depth sweep trains on 10,000 simulated measurements per step, while the table above uses exact probabilities. The sampling noise makes the optimizer stop early, so it is restarted until each training has used about 250 steps. This brings the results close to exact training: at depth 3 the normalized ratios are 0.75 (penalty) and 0.94 (XY mixer), medians of 5 seeds.
+The depth sweep trains on 10,000 simulated measurements per step, while the table above uses exact probabilities. The sampling noise makes the optimizer stop early, so it is restarted until each training has used about 250 steps. This brings the results close to exact training: at depth 3 the normalized ratios are 0.77 (penalty) and 0.94 (XY mixer), medians of 5 seeds.
 
 ## Install and run
 
