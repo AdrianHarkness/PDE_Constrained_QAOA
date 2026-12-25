@@ -167,7 +167,7 @@ def test_choices_figure_shows_the_right_ratios(instance, n_best):
 
 
 def test_depth_sweep_scores_without_penalty(monkeypatch):
-    monkeypatch.setattr(helpers, "training_optimizer", lambda: COBYLA(rhobeg=0.1, maxiter=5))
+    monkeypatch.setattr(helpers, "depth_sweep_optimizer", lambda: COBYLA(rhobeg=0.1, maxiter=5))
 
     result = helpers.run_depth_sweep(helpers.build_penalty_qubo(Q, q, c, S, LAM), [1], Q, q, c, S, seeds=[0])
     assert list(result) == list(helpers.METRICS)

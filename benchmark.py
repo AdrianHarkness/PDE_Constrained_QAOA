@@ -10,7 +10,9 @@ Run once after every fix, then look at the dashboard in results/progress.png:
                                              # benchmark pde_qaoa_helpers.py from another commit
 
 The problem (Q, q, c, lambda, penalty matrices) comes from pde_qaoa_helpers.py, so
-fixes there are picked up. Circuits are simulated exactly, without shot or gate noise.
+fixes there are picked up. Circuits are simulated exactly, without gate noise. The methods
+"penalty" and "xy" also train on exact costs; "penalty_sampled" and "xy_sampled" train on
+10,000 simulated measurements per cost value, like run_depth_sweep. All are scored exactly.
 Training copies run_depth_sweep through SETTINGS below: change it when run_depth_sweep
 changes. The starting angles, the optimizer and the cost scaling come from the working
 tree, also with --ref. Every stage uses the same seeds, so stages can be compared seed by seed.
@@ -51,10 +53,12 @@ FIGURE = ROOT / "results" / "progress.png"
 
 S = 2
 INSTANCES = ("QUBO_4", "QUBO_3")  # the first is the main one
-METHODS = ("penalty", "xy")
+METHODS = ("penalty", "xy")  # trained on exact costs
+SAMPLED = ("penalty_sampled", "xy_sampled")  # the same circuits, trained on simulated measurements
+SHOTS = 10_000  # measurements per cost value, as in run_depth_sweep
 DEPTHS = (1, 3, 5)
 SEEDS = range(10)
-SETTINGS = {"optimizer": "COBYLA(rhobeg=0.1,maxiter=250)", "cvar": 0.25, "init": "ramp[1,-0.6]+-20%", "cost_scale": "rms(J,h)"}
+SETTINGS = {"optimizer": "RestartedCOBYLA(rhobeg=0.4,tol=0.04,maxiter=250)", "cvar": 0.25, "init": "ramp[1,-0.6]+-20%", "cost_scale": "rms(J,h)"}
 
 METRICS = ("feasibility", "ar_penalized", "ar_objective", "normalized_ar", "p_optimal")
 FIELDS = ("stage", "commit", "date", "settings", "instance", "method", "depth", "seed", "lambda") + METRICS + ("cnots",)
@@ -98,6 +102,12 @@ class Model:
         p = self.probabilities(angles)[self.order]
         before = np.cumsum(p) - p
         return np.clip(alpha - before, 0, p) @ self.cost[self.order] / alpha
+
+    def sampled_cvar(self, angles, alpha, shots, rng):
+        """The same, estimated from *shots* measurements drawn with *rng*."""
+        cumulative = np.cumsum(self.probabilities(angles)[self.order])
+        measured = np.searchsorted(cumulative, rng.random(shots) * cumulative[-1])  # positions in order of cost
+        return self.cost[self.order[np.sort(measured)[: round(alpha * shots)]]].mean()
 
 
 class PenaltyModel(Model):
@@ -249,14 +259,18 @@ def _init_worker(problems):
 
 def _run(job):
     """Train on cost / scale, which is the same as using gamma / scale on the original cost."""
-    from pde_qaoa_helpers import training_optimizer
+    from pde_qaoa_helpers import depth_sweep_optimizer
 
     instance, method, depth, seed = job
-    model = _problems[instance][1][method]
+    model = _problems[instance][1][method.removesuffix("_sampled")]
+    if method in SAMPLED:
+        rng = np.random.default_rng([seed, depth])  # goes on from one evaluation to the next: fresh samples each time
+        cost = lambda angles: model.sampled_cvar(angles, SETTINGS["cvar"], SHOTS, rng)
+    else:
+        cost = lambda angles: model.cvar(angles, SETTINGS["cvar"])
     x0 = initial_point(depth, np.random.default_rng(seed))
     to_physical = np.repeat([1 / model.scale, 1], depth)  # gammas, betas
-    result = training_optimizer().minimize(
-        lambda x: model.cvar(x * to_physical, SETTINGS["cvar"]) / model.scale, x0)
+    result = depth_sweep_optimizer().minimize(lambda x: cost(x * to_physical) / model.scale, x0)
     return job, score(model, model.probabilities(result.x * to_physical))
 
 
@@ -296,8 +310,8 @@ def run_stage(stage, ref, data_pattern, workers):
                 guess["ar_penalized"] = guess["ar_objective"]
                 results.append(((instance, "random_feasible", 0, 0), guess))
 
-    jobs = [(i, m, d, seed) for i in INSTANCES for m in METHODS for d in DEPTHS for seed in SEEDS]
-    jobs.sort(key=lambda job: (job[1] != "penalty", -job[2]))  # longest first
+    jobs = [(i, m, d, seed) for i in INSTANCES for m in METHODS + SAMPLED for d in DEPTHS for seed in SEEDS]
+    jobs.sort(key=lambda job: (not job[1].startswith("penalty"), -job[2]))  # longest first
     start = time.time()
     with get_context("spawn").Pool(workers, _init_worker, (problems,)) as pool:
         counting = {key: pool.map_async(count_cnots, pair) for key, pair in circuits.items()}
@@ -306,12 +320,14 @@ def run_stage(stage, ref, data_pattern, workers):
     print(f"{len(jobs)} runs in {time.time() - start:.0f}s")
 
     settings = " ".join(f"{k}={v}" for k, v in SETTINGS.items())
-    rows = [
-        dict(zip(FIELDS, (stage, commit, date.today().isoformat(), settings, *job, f"{problems[job[0]][0]:.6g}")),
-             **{k: f"{v:.6g}" for k, v in scores.items()},
-             cnots=cnots[job[:2]][0] + job[2] * cnots[job[:2]][1] if job[:2] in cnots else "")
-        for job, scores in sorted(results)
-    ]
+    rows = []
+    for job, scores in sorted(results):
+        instance, method, depth, _ = job
+        used = settings + f" shots={SHOTS}" if method in SAMPLED else settings
+        start_cnots, layer_cnots = cnots.get((instance, method.removesuffix("_sampled")), (None, None))
+        rows.append(dict(zip(FIELDS, (stage, commit, date.today().isoformat(), used, *job, f"{problems[instance][0]:.6g}")),
+                         **{k: f"{v:.6g}" for k, v in scores.items()},
+                         cnots="" if start_cnots is None else start_cnots + depth * layer_cnots))
     LOG.parent.mkdir(exist_ok=True)
     is_new = not LOG.exists()
     with LOG.open("a", newline="") as handle:
@@ -375,11 +391,14 @@ def print_report(rows, instance):
         for method in ("random", "random_feasible"):
             cells = "".join(f"{values(rows, stage, instance, method, 0, m)[0]:>15.4f} " for m in METRICS)
             print(f"{stage:<18}{method:<17}{'-':>2} {cells}")
-        for method in METHODS:
+        for method in METHODS + SAMPLED:
+            if not len(values(rows, stage, instance, method, DEPTHS[0], METRICS[0])):
+                continue  # training on samples is logged from stage 19 on
+            compare = k and len(values(rows, stages[k - 1], instance, method, DEPTHS[0], METRICS[0]))
             for depth in DEPTHS:
                 cells = ""
                 for m in METRICS:
-                    clear = k and impact(rows, stages[k - 1], stage, instance, method, depth, m)[1]
+                    clear = compare and impact(rows, stages[k - 1], stage, instance, method, depth, m)[1]
                     cells += f"{np.median(values(rows, stage, instance, method, depth, m)):>15.4f}{'*' if clear else ' '}"
                 print(f"{stage:<18}{method:<17}{depth:>2} {cells}")
 
@@ -415,7 +434,8 @@ def effect(rows, before, after, instance, method, depth, metric):
     else:
         change, clear = impact(rows, before, after, instance, method, depth, metric)
         middle = np.median(change)
-        good, text = middle > 0, f"{middle:+.2f}" if metric == "normalized_ar" else f"{100 * middle:+.2g} pts"
+        digits = "+.2f" if abs(middle) >= 0.005 else "+.1g"
+        good, text = middle > 0, f"{middle:{digits}}" if metric == "normalized_ar" else f"{100 * middle:+.2g} pts"
     if np.abs(change).max() < 1e-9:
         return "no change", ""
     if not clear:
@@ -462,9 +482,9 @@ def plot_dashboard(rows, instance, depth, path):
     plt.rcParams.update({"font.size": 10, "text.color": INK, "axes.labelcolor": MUTED,
                          "xtick.color": MUTED, "ytick.color": MUTED})
     table_height = 0.95 + 0.34 * len(fixes)
-    fig = plt.figure(figsize=(14, 11 + table_height), dpi=130, layout="constrained")
+    fig = plt.figure(figsize=(14, 14 + table_height), dpi=130, layout="constrained")
     fig.get_layout_engine().set(w_pad=0.16, h_pad=0.06)
-    head, top, mid, low, foot = fig.subfigures(5, 1, height_ratios=[1.15, 4.5, 4.8, table_height, 0.45])
+    head, top, mid, samples, low, foot = fig.subfigures(6, 1, height_ratios=[1.15, 4.5, 4.8, 3, table_height, 0.45])
 
     # Where things stand
     head.text(0.012, 0.93, f"QAOA progress after fix {latest.replace(' ', ' (', 1)})" if fixes else "QAOA progress: starting point",
@@ -477,7 +497,7 @@ def plot_dashboard(rows, instance, depth, path):
         head.text(0.105, y, f"{as_percent(middle(latest, method, 'feasibility'))} of samples are feasible.  Finds the optimum "
                   f"{against_guessing(odds)} random guessing.  Needs {middle(latest, method, 'cnots'):,.0f} CNOTs.",
                   fontsize=12.5, va="center")
-    head.text(0.988, 0.9, f"{instance}, at most {S} sources, depth {depth}\nmedian of {len(SEEDS)} seeds, noiseless",
+    head.text(0.988, 0.9, f"{instance}, at most {S} sources, depth {depth}\nmedian of {len(SEEDS)} seeds, noiseless, trained on exact costs",
               fontsize=9.5, color=MUTED, ha="right", va="top")
 
     # Progress: each metric after each fix
@@ -514,7 +534,7 @@ def plot_dashboard(rows, instance, depth, path):
         ax.set_ylim(0 if metric == "p_optimal" else -0.02, ceiling)
         if len(runs) > 1:
             ax.text(0.012, 0.63, "wrong problem", transform=ax.transAxes, rotation=90, fontsize=9, color=MUTED, va="center")
-        ax.set_xticks(x, [s.replace(" ", "\n", 1) for s in stages] if len(stages) <= 4 else [number(s) for s in stages])
+        ax.set_xticks(x, [s.replace(" ", "\n", 1) for s in stages] if len(stages) <= 4 else ["start", *map(number, stages[1:])])
         ax.tick_params(axis="x", labelsize=10)
         if percent:
             ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{100 * v:g}%"))
@@ -590,6 +610,39 @@ def plot_dashboard(rows, instance, depth, path):
     right.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
     right.xaxis.set_minor_formatter("")
     right.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{100 * v:g}%"))
+
+    # Training on samples: the first stage that logged it, and now
+    logged = [s for s in stages if len(values(rows, s, instance, SAMPLED[0], depth, "p_optimal"))]
+    shown = [(m, s) for m in METHODS for s in dict.fromkeys([logged[0], latest])]
+    axes = samples.subplots(1, 2, sharey=True)
+    since = f", before fix {number(logged[1])} and now" if len(logged) > 1 else ""
+    samples.suptitle(f"Training on samples{since}", x=0.012, ha="left", fontsize=12, fontweight="bold")
+    subtitles = {"normalized_ar": "approximation ratio (normalized)", "p_optimal": "chance of the optimum"}
+    for ax, (metric, subtitle) in zip(axes, subtitles.items()):
+        ax.spines[["top", "right", "left"]].set_visible(False)
+        ax.spines["bottom"].set_color(BASE)
+        ax.tick_params(length=0)
+        ax.set_axisbelow(True)
+        ax.grid(axis="x", color=GRID, linewidth=0.8)
+        level = guess(rows, latest, instance, metric)
+        ax.axvspan(0, level, color=SHADE, linewidth=0, zorder=0)
+        ax.axvline(level, color=MUTED, linewidth=1.3, linestyle=dashes, zorder=1)
+        highest = level
+        for y, (method, stage) in enumerate(shown):
+            lo, mid_, hi = np.percentile(values(rows, stage, instance, f"{method}_sampled", depth, metric), [25, 50, 75])
+            now = stage == latest
+            ax.errorbar(mid_, y, xerr=[[mid_ - lo], [hi - mid_]], color=COLORS[method], marker=MARKERS[method], alpha=1 if now else 0.45,
+                        markersize=11 if now else 8, markeredgecolor="white", elinewidth=1.3, zorder=3)
+            ax.annotate(as_percent(mid_) if metric == "p_optimal" else f"{mid_:.2f}", (1.01, y),
+                        xycoords=ax.get_yaxis_transform(), va="center", fontsize=11, fontweight="bold" if now else "normal")
+            highest = max(highest, hi)
+        ax.set_xlim(0, 1.06 * highest)
+        ax.set_ylim(len(shown) - 0.4, -0.6)
+        ax.set_yticks(range(len(shown)), [f"{LABELS[m]}, {'now' if s == latest else 'before'}" for m, s in shown])
+        ax.set_xlabel(subtitle)
+    axes[0].set_title(f"each cost value comes from {SHOTS:,} measurements, as in the depth sweep notebook; further right is better",
+                      loc="left", fontsize=9.5, color=MUTED)
+    axes[1].xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{100 * v:g}%"))
 
     # What each fix did
     ax = low.subplots()

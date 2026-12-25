@@ -335,6 +335,34 @@ def training_optimizer():
     return COBYLA(rhobeg=0.1, maxiter=250)
 
 
+class RestartedCOBYLA(COBYLA):
+    """COBYLA that starts again from where it stopped until about maxiter evaluations are used.
+
+    COBYLA can only shrink its base step. Shot noise makes it do so too early, and it stops
+    after about 40 evaluations at depth 3. Every restart begins with a step of rhobeg again.
+    """
+
+    def __init__(self, rhobeg, tol, maxiter):
+        super().__init__(rhobeg=rhobeg, tol=tol, maxiter=maxiter)
+        self._rhobeg, self._tol, self._maxiter = rhobeg, tol, maxiter
+
+    def minimize(self, fun, x0, jac=None, bounds=None):
+        used = 0
+        while True:
+            run = COBYLA(rhobeg=self._rhobeg, tol=self._tol, maxiter=self._maxiter - used)
+            result = run.minimize(fun, x0, jac, bounds)
+            x0, used = result.x, used + result.nfev
+            if self._maxiter - used < len(x0) + 2:  # COBYLA needs this many
+                result.nfev = used
+                return result
+
+
+def depth_sweep_optimizer():
+    """Optimizer for run_depth_sweep. Its steps (0.4, then 0.04 per angle) stay large enough to
+    change the cost by more than the noise of 10,000 shots."""
+    return RestartedCOBYLA(rhobeg=0.4, tol=0.04, maxiter=250)
+
+
 def make_callback(store):
     """Create a QAOA optimization callback that logs to *store*."""
     def callback(eval_count, parameters, value, metadata):
@@ -989,7 +1017,7 @@ def run_depth_sweep(model, depths, Q, q, c, s,
         for j, seed in enumerate(seeds):
             qaoa_kwargs = dict(
                 sampler=ReseedingSampler(np.random.default_rng([seed, p]), default_shots=10_000),
-                optimizer=training_optimizer(),
+                optimizer=depth_sweep_optimizer(),
                 reps=p,
                 initial_point=qiskit_initial_point(p, np.random.default_rng(seed)),
                 aggregation=0.25,

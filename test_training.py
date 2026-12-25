@@ -135,7 +135,7 @@ def test_benchmark_trains_on_the_scaled_cost(monkeypatch):
             return type("Result", (), {"x": x0})
 
     optimizer = Optimizer()
-    monkeypatch.setattr(helpers, "training_optimizer", lambda: optimizer)
+    monkeypatch.setattr(helpers, "depth_sweep_optimizer", lambda: optimizer)
     model = xy_case()[0]
     monkeypatch.setitem(benchmark._problems, "I", (0, {"xy": model}))
     _, scores = benchmark._run(("I", "xy", DEPTH, 3))
@@ -146,6 +146,27 @@ def test_benchmark_trains_on_the_scaled_cost(monkeypatch):
     assert scores == pytest.approx(benchmark.score(model, model.probabilities(physical)))
 
 
+def test_benchmark_trains_on_samples_like_the_depth_sweep(monkeypatch):
+    class Optimizer:
+        def minimize(self, fun, x0):
+            self.values = np.array([fun(x0) for _ in range(20)])
+            return type("Result", (), {"x": x0})
+
+    optimizer = Optimizer()
+    monkeypatch.setattr(helpers, "depth_sweep_optimizer", lambda: optimizer)
+    model = xy_case()[0]
+    monkeypatch.setitem(benchmark._problems, "I", (0, {"xy": model}))
+    _, scores = benchmark._run(("I", "xy_sampled", DEPTH, 3))
+    first = optimizer.values
+    gammas, betas = helpers.initial_angles(DEPTH, np.random.default_rng(3))
+    physical = np.r_[gammas / model.scale, betas]
+    assert len(set(first)) == 20  # fresh samples at every evaluation
+    assert abs(first.mean() - model.cvar(physical, 0.25) / model.scale) < 4 * first.std() / np.sqrt(20)
+    assert scores == pytest.approx(benchmark.score(model, model.probabilities(physical)))  # exact
+    benchmark._run(("I", "xy_sampled", DEPTH, 3))
+    np.testing.assert_array_equal(optimizer.values, first)
+
+
 def test_depth_sweep_starts_from_the_ramp(monkeypatch):
     class Stop(Exception):
         pass
@@ -153,7 +174,7 @@ def test_depth_sweep_starts_from_the_ramp(monkeypatch):
     def optimizer(fun, x0, **_):
         raise Stop(x0, fun(x0))
 
-    monkeypatch.setattr(helpers, "training_optimizer", lambda: optimizer)
+    monkeypatch.setattr(helpers, "depth_sweep_optimizer", lambda: optimizer)
     model, problem, _, _ = penalty_case()
     with pytest.raises(Stop) as stopped:
         helpers.run_depth_sweep(problem, [DEPTH], Q, q, c, S, seeds=[5])
@@ -170,7 +191,7 @@ def test_depth_sweep_starts_from_the_ramp(monkeypatch):
 
 
 def test_depth_sweep_accepts_a_constraint(monkeypatch):
-    monkeypatch.setattr(helpers, "training_optimizer", lambda: helpers.COBYLA(maxiter=4))
+    monkeypatch.setattr(helpers, "depth_sweep_optimizer", lambda: helpers.COBYLA(maxiter=4))
     problem = helpers.build_bqo(Q, q, c, S, constraint_sense="<=")
     result = helpers.run_depth_sweep(problem, [1], Q, q, c, S, seeds=[0])
     assert np.isfinite(result["ar"]).all() and 0 < result["feasibility"] <= 1
@@ -178,7 +199,7 @@ def test_depth_sweep_accepts_a_constraint(monkeypatch):
 
 
 def test_depth_sweep_is_reproducible(monkeypatch):
-    monkeypatch.setattr(helpers, "training_optimizer", lambda: helpers.COBYLA(maxiter=4))
+    monkeypatch.setattr(helpers, "depth_sweep_optimizer", lambda: helpers.COBYLA(maxiter=4))
     problem = penalty_case()[1]
     sweep = lambda depths, seeds: np.array(list(helpers.run_depth_sweep(problem, depths, Q, q, c, S, seeds=seeds).values()))
     np.random.seed(0)
@@ -199,7 +220,7 @@ def test_every_sampler_call_has_its_own_seed(monkeypatch):
         return run(self, *args, **kwargs)
 
     monkeypatch.setattr(helpers.AerSimulator, "run", record)
-    monkeypatch.setattr(helpers, "training_optimizer", lambda: helpers.COBYLA(maxiter=6))
+    monkeypatch.setattr(helpers, "depth_sweep_optimizer", lambda: helpers.COBYLA(maxiter=6))
     sweep = lambda: helpers.run_depth_sweep(penalty_case()[1], [1, 2], Q, q, c, S, seeds=range(2))
     sweep()
     first = used.copy()
@@ -248,3 +269,64 @@ def test_optimizer_stays_near_the_start():
     np.testing.assert_array_equal(points[0], x0)
     assert first.max() == pytest.approx(0.1)  # COBYLA's own default is 1
     assert len(points) == 250
+
+
+def noisy(points, seed=0):
+    """A bowl with its minimum at 1, measured with noise. Appends every point it is asked for to *points*."""
+    rng = np.random.default_rng(seed)
+
+    def cost(x):
+        points.append(np.copy(x))
+        return np.sum((x - 1) ** 2) + rng.normal(scale=0.05)
+
+    return cost
+
+
+def test_restarted_optimizer(monkeypatch):
+    runs = []  # start, evaluations allowed, result of every COBYLA run
+    minimize = helpers.COBYLA.minimize
+
+    def record(self, fun, x0, *args):
+        result = minimize(self, fun, x0, *args)
+        runs.append((np.copy(x0), self.settings["maxiter"], np.copy(result.x), result.nfev))
+        return result
+
+    monkeypatch.setattr(helpers.COBYLA, "minimize", record)
+    points, x0 = [], np.zeros(6)
+    optimizer = helpers.depth_sweep_optimizer()
+    result = optimizer.minimize(noisy(points), x0)
+
+    assert 250 - (len(x0) + 2) < len(points) <= 250 and result.nfev == len(points)
+    assert len(runs) > 2 and runs[0][3] < 100  # the first run stopped early
+    np.testing.assert_array_equal(runs[0][0], x0)
+    used = 0
+    for (_, _, end, evaluations), (start, allowed, _, _) in zip(runs, runs[1:]):
+        used += evaluations
+        np.testing.assert_array_equal(start, end)  # goes on from the last result
+        assert allowed == 250 - used
+        assert np.abs(points[used + 1] - start).max() == pytest.approx(0.4)  # with a large step again
+    np.testing.assert_array_equal(result.x, runs[-1][2])
+
+    again = []
+    np.testing.assert_array_equal(optimizer.minimize(noisy(again), x0).x, result.x)  # nothing left over
+    np.testing.assert_array_equal(again, points)
+
+
+@pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize("n, maxiter", [(2, 4), (2, 30), (6, 41), (10, 100)])
+def test_restarted_optimizer_keeps_to_the_limit(n, maxiter, seed):
+    points = []
+    helpers.RestartedCOBYLA(rhobeg=0.4, tol=0.04, maxiter=maxiter).minimize(noisy(points, seed), np.zeros(n))
+    assert maxiter - (n + 2) < len(points) <= maxiter
+
+
+def test_which_optimizer_trains_what(monkeypatch):
+    single = helpers.training_optimizer()
+    assert type(single) is helpers.COBYLA
+    assert (single.settings["rhobeg"], single.settings["maxiter"]) == (0.1, 250)
+
+    used = []
+    minimize = helpers.RestartedCOBYLA.minimize
+    monkeypatch.setattr(helpers.RestartedCOBYLA, "minimize", lambda self, *args, **kwargs: used.append(self) or minimize(self, *args, **kwargs))
+    helpers.run_depth_sweep(penalty_case()[1], [1], Q, q, c, S, seeds=[0, 1])
+    assert len(used) == 2
